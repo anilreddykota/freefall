@@ -172,7 +172,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run validated command lines in order through safety in the current mode. Coordinates are
+        pixels of the latest freefall_observe JPEG. In drive mode without the app, observe before each
+        batch. Start with `open "App name"` alone to open or switch to an app: it then stays the window
+        you work in and is put back in front for every observe and batch (do not click the taskbar).
+        Put a whole step in one batch, since a batch that types asks the user once, for up to a minute."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -200,7 +204,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_set_mode(mode: Mode) -> dict:
-        """Select a supported input mode while idle. Only the app can grant drive consent."""
+        """Select a supported input mode while idle. Only the user can grant drive consent: in the app,
+        or (Windows without the app, server started with FREEFALL_MCP_LIVE=1) in a dialog on their screen."""
         return await bridge.call("set_mode", mode=mode)
 
     return m

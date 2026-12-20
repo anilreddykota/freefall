@@ -130,6 +130,12 @@ SYSTEM_PROMPT = _platform_prompt()
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
 _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+_WINDOWS_START_LINE = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."""
+_WINDOWS_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Notepad", open "Chrome", open "Downloads"), then look at the next screenshot before you click. Never use Start, alt+tab or the taskbar for that.
+- To open a web page write open "https://..."; inside a browser ctrl+l focuses the address bar and ctrl+t opens a new tab."""
+WINDOWS_OPEN_COMMAND = (
+    'open "Name"               (open an app or folder, or switch to an app; also open "https://example.com")\n'
+)
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
@@ -259,6 +265,7 @@ def system_prompt(
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
+    can_open: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
 ) -> str:
@@ -266,6 +273,8 @@ def system_prompt(
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
     on macOS the prompt lists it and stops suggesting Spotlight.
+
+    can_open: the terminal runner on Windows opens apps and links itself.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -285,6 +294,10 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if can_open and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", WINDOWS_OPEN_COMMAND + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

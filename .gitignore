@@ -9,6 +9,7 @@ runs/
 .scratch/
 .tools/
 clients/windows/packaging/out/
+clients/windows/packaging/talk/out/
 .DS_Store
 *.egg-info/
 build/

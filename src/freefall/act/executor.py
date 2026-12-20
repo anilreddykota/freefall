@@ -51,6 +51,8 @@ class Executor:
         self.live = live
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
+        # Windows, real input: the window the agent works in (windows_apps.Focus).
+        self.focus = None
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
@@ -61,6 +63,17 @@ class Executor:
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
+            return res
+        if cmd.verb == "open" and self.live and self.focus is not None:
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                return res
+            try:
+                res.opened_kind = await asyncio.to_thread(self.focus.open, cmd.args["text"])
+                res.injected = True
+            except Exception as exc:
+                res.error = str(exc) or type(exc).__name__
+            res.posted_t = self.clock.now()
             return res
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
@@ -81,6 +94,10 @@ class Executor:
             res.error = type_refusal(len(cmd.args.get("text", "")), limit)
             if res.error:
                 return res
+        keys = cmd.verb == "type" or cmd.verb == "press"
+        if self.live and self.focus is not None and keys and not await asyncio.to_thread(self.focus.restore):
+            res.error = "another window is in front, so nothing was typed: open the app again, then look"
+            return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
@@ -96,6 +113,11 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        if res.injected and self.focus is not None:
+            if cmd.verb in ("click", "double", "drag") and self.pointer is not None:
+                self.focus.clicked(*self.pointer)
+            elif cmd.verb == "press":
+                self.focus.pressed(cmd.args["keys"])
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

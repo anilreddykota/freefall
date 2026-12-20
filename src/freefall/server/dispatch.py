@@ -17,8 +17,9 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
+from . import local_live
 
 
 def target(cmd, frame):
@@ -165,6 +166,15 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
+    def ordered_verdict(self, cmd, v):
+        v = super().ordered_verdict(cmd, v)
+        s = self.s
+        if v.action == "allow" and self.live and s.local_live and self.confirmations and local_live.unseen(cmd):
+            # No app reports what has focus, so the gate cannot tell a search
+            # field from a terminal or a chat box.
+            return Verdict("confirm", local_live.UNSEEN, v.risk, v.decision_ms, v.backend)
+        return v
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -177,6 +187,10 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if live := s.local_live:
+            approved = live.active and await live.confirm(cmd.raw, verdict.reason)
+            await s.label("Working")
+            return approved is True
         approved = await s.request(
             key,
             "confirm.request",
@@ -260,7 +274,12 @@ def scripted(spec: str | None) -> bool:
 
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
-        super().__init__(DryRunBackend(), session.clock)
+        live = session.local_live if session.mode == "drive" else None
+        if live is not None and live.active:
+            super().__init__(live.backend, session.clock, local_live.BatchSwitch(live.switch), live=True)
+            self.focus = live.focus
+        else:
+            super().__init__(DryRunBackend(), session.clock)
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
@@ -282,6 +301,12 @@ class WireSink(Executor):
         if cmd.verb == "task":
             await s.publish_tasks()
         if s.local:
+            if self.live:
+                # The client picked its coordinates on the frame it observed.
+                if s.observed is None or stale(cmd, s.observed, s.ring.newest(), s.clock.now()):
+                    return ExecResult(cmd, error="stale_target")
+                if self.stopping():
+                    return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:

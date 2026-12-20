@@ -1,7 +1,7 @@
 """Speech-to-text on this computer: a small catalog of open models, run by
 ONNX Runtime on the CPU through onnx-asr.
 
-Specs: `parakeet:v3`, `canary:180m-flash`, `whisper:small`, `whisper:turbo`.
+Specs: `parakeet:v3`, `parakeet:v2`, `canary:180m-flash`, `whisper:small`, `whisper:turbo`.
 A model is fetched once with `freefall speech-model install <spec>`, pinned to
 one revision and checked against the hashes below. After that nothing leaves
 the machine to transcribe.
@@ -30,6 +30,7 @@ from typing import Callable, Iterable
 import httpx
 
 RATE = 16_000
+HINTED_TOKENS_PER_S = 40  # Telugu takes up to 3 tokens a letter
 THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
@@ -72,7 +73,7 @@ MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        "676e7dfc730a954fba4463b3c03611ab513fa273",
         {
             "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -85,6 +86,28 @@ MODELS = {
                 "encoder-model.int8.onnx",
                 652183999,
                 "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+            ),
+        },
+        "nemo-conformer-tdt",
+        "int8",
+    ),
+    # English only: it cannot take an English command for another language.
+    "parakeet:v2": LocalModel(
+        "parakeet-tdt-0.6b-v2-int8",
+        "istupakov/parakeet-tdt-0.6b-v2-onnx",
+        "41d4fb3bd557d47b9d48e0af8160f2fe7d3c05b9",
+        {
+            "config.json": ("config.json", 221, "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"),
+            "vocab.txt": ("vocab.txt", 9384, "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"),
+            "decoder_joint-model.int8.onnx": (
+                "decoder_joint-model.int8.onnx",
+                16218774,
+                "17de74bc12c87e81556d22d811a836cdab8ff271ea4aedb66c8122422e692804",
+            ),
+            "encoder-model.int8.onnx": (
+                "encoder-model.int8.onnx",
+                636386400,
+                "cae99be49f7c3534ca5325aa268a824cea7892041683d52e2827d6797b1da93f",
             ),
         },
         "nemo-conformer-tdt",
@@ -363,7 +386,33 @@ class Model:
             return ""
         # The loaded model is shared. Override its default only for this utterance.
         options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
+        if language_hint and MODELS[self.spec].kind == "whisper":
+            text = self._whisper_hinted(wave, language_hint.split("-")[0].lower())
+            if text is not None:
+                return text.strip()
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
+
+    def _whisper_hinted(self, wave, code: str) -> str | None:
+        """Whisper with the user's language as a hint: English when it hears
+        English, else `code`. None when Whisper has no such language.
+
+        Detection alone took short Telugu commands for Tamil, and forcing
+        Telugu turned English commands into endless repeated letters, so a
+        user who mixes the two needs both. The audio is encoded once. This
+        uses onnx-asr's internals; its version is pinned in pyproject.toml."""
+        np, asr = self.np, self.asr.asr
+        wanted = asr._tokens.get(f"<|{code}|>")
+        if wanted is None:
+            return None
+        english = asr._tokens["<|en|>"]
+        encoded = asr._encode(wave[None], np.array([len(wave)], dtype=np.int64))
+        heard = int(asr._decoding(encoded, asr._detect_lang_input, 3)[0, 1])
+        tokens = asr._transcribe_input.copy()
+        tokens[:, 1] = english if heard == english else wanted
+        # A wrong guess can repeat one letter up to Whisper's limit (20 s of
+        # work for 3 s of speech): allow no more tokens than speech can hold.
+        limit = min(448, 32 + int(len(wave) / RATE * HINTED_TOKENS_PER_S))
+        return asr._decode_tokens(asr._decoding(encoded, tokens, limit)[0]).text
 
 
 _model: Model | None = None

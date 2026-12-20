@@ -285,7 +285,13 @@ stt_language = "fr"
 
 Restart the brain for the change to take effect (quit and reopen the app if it starts the brain for you). For a brain you start yourself, you can also set `FREEFALL_STT_LANGUAGE=fr`. The code goes to speech-to-text (OpenAI, Groq, a compatible server, whisper-local or Gemini) and tells the planner how to read you; Live mode detects the language itself. Leave it unset or empty to keep automatic language detection.
 
-The on-device Canary model uses this setting for English (`en`), French (`fr`), German (`de`) and Spanish (`es`). With `auto` or another language, Canary keeps its usual language preference. On-device Parakeet and Whisper still detect the language themselves.
+The on-device Canary model uses this setting for English (`en`), French (`fr`), German (`de`) and Spanish (`es`). With `auto` or another language, Canary keeps its usual language preference. On-device Parakeet detects the language itself. On-device Whisper does too with `auto`; with a language set, it uses English when it hears English and that language otherwise.
+
+On Windows, `freefall talk` is a hold-to-talk session: hold Ctrl+Space, speak, let go. The microphone is open only while the key is down, the speech model stays loaded, and each request knows the ones before it. Hold the key and speak while it works to change what it does; tap the key to stop it. The microphone button on the bar turns on hands-free: it listens without the key until you say "stop listening". Say "Freefall" first, unless it was busy in the last 30 seconds. Speech is turned into text on your computer; talk that reached it by mistake can go to your model as text with a screenshot, so turn it off when others talk. "Yes" or "no" answers its questions; for money, deleting, posting and signing in, hold the key or say its name with the yes. It can also draw on the screen (boxes, arrows, text, freehand lines): "write the score in red", "show me where to click", "clear the drawings". A small bar (`pip install -e '.[voice,local-stt,app]'`) takes typed requests too, lists the steps of the one that is running (Up brings the request back to correct it), and has a Stop button. Esc twice stops a request too. It is a dry run unless you add `--live`, which asks you once to type `live` and then asks once for each request that types or sends (you can turn that off until you close it), and every time for money, deleting, posting, signing in and terminals. It remembers the last requests and how they ended for a day, and what you ask it to: "remember that Sam is my brother", "forget Sam", "what do you remember", "forget everything". That is kept in `~/.freefall/talk-memory.json` on your computer and sent to your model with each request; `--no-memory` keeps nothing after the session. `clients/windows/packaging/talk/build-talk.ps1` builds it as an app, Freefall.exe: no terminal, a setup window for the key and the speech model, and a bar that can be small or hidden (the icon near the clock, or starting Freefall again, brings it back). The app is not code-signed, so on another PC Windows may warn about an unknown publisher. `--key f9` picks another key, `--mute` turns spoken replies off.
+
+On Windows, `freefall run --overlay` shows a small companion that follows your pointer and flies to where Freefall is about to act. Clicks pass through it and it is left out of screen captures. `FREEFALL_OVERLAY=1` turns it on for every run and for `freefall mcp`.
+
+`freefall run --speak` reads replies aloud on this computer, in Telugu or English, with [Piper](https://github.com/OHF-voice/piper1-gpl): `pip install piper-tts`, then `python -m freefall.audio.speak install`.
 
 **Permissions.** Onboarding walks you through each one and opens the right System Settings page.
 
@@ -381,6 +387,8 @@ Tools:
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
 
+On Windows, real input without the app is opt-in: start the MCP server with `FREEFALL_MCP_LIVE=1` (`claude mcp add freefall -e FREEFALL_MCP_LIVE=1 -- freefall mcp`). `freefall_set_mode drive` then opens a dialog, and `freefall_act` sends real clicks and keys only after you click Yes. A batch that types or presses keys other than navigation keys is shown whole in one dialog, where you can also choose not to be asked about typing again until live input ends. Typing into a terminal, and lines the safety gate finds risky, always ask on their own. `open "Name"` opens or switches to an app, which is then kept in front for the next batches. Most clicks do not ask: without the app, Freefall cannot tell whether a button sends, buys or deletes. Esc twice goes back to dry-run, and using the mouse or keyboard stops the current batch. `freefall_run_task` stays dry-run only there.
+
 ## Use any model
 
 | Provider string | Uses |
@@ -407,6 +415,7 @@ Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by de
 | Model | Download | Notes |
 |---|---|---|
 | `parakeet:v3` | 670 MB | recommended, 25 European languages |
+| `parakeet:v2` | 650 MB | English only; `freefall talk` uses it first when it is downloaded |
 | `canary:180m-flash` | 580 MB | English, French, German or Spanish, selected with `stt_language` or your system preference |
 | `whisper:small` | 250 MB | 99 languages, weaker on single words |
 | `whisper:turbo` | 1.1 GB | 99 languages, slow on Intel Macs |

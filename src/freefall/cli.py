@@ -894,7 +894,10 @@ def watch_user_input(brain, executor, loop):
     return on_user_input
 
 
-async def _run_async(args, cfg: Config) -> int:
+async def _run_async(args, cfg: Config, talk=None):
+    """One run. `talk`: the hold-to-talk session it belongs to (talk.py), which
+    keeps the voice and the companion, answers confirmations in dialogs and
+    gets the RunResult back instead of an exit code."""
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
@@ -946,6 +949,10 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    if live:
+        from .act.windows_apps import make_focus
+
+        executor.focus = make_focus()
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -978,7 +985,7 @@ async def _run_async(args, cfg: Config) -> int:
         threshold=cfg.risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
-        confirm=terminal_confirm,
+        confirm=talk.live.confirm if talk and live else terminal_confirm,
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
         fast_path=cfg.risk_fast_path,
@@ -1013,8 +1020,15 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            can_open=sys.platform == "win32",
+            # On Windows only the session of `freefall talk` has something to draw with.
+            draw=sys.platform != "win32" or bool(talk and talk.ink),
         ),
     )
+    if talk:
+        brain.hints += (remembered := talk.hints())
+        brain.private_hints += remembered
+        talk.brain = brain
 
     monitor = None
     if not args.no_tap:
@@ -1022,12 +1036,16 @@ async def _run_async(args, cfg: Config) -> int:
 
         loop = asyncio.get_running_loop()
         on_user_input = watch_user_input(brain, executor, loop)
+        if talk and live:
+            on_user_input = talk.live.watch(on_user_input)
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
         brain.user_idle = monitor.idle_for
+        if talk and live:
+            talk.live.attach(monitor, killswitch, executor.focus)
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
@@ -1044,14 +1062,39 @@ async def _run_async(args, cfg: Config) -> int:
                 + ("; your input pauses the agent" if live else "")
             )
 
+    speaker = None
+    if getattr(args, "speak", False):
+        from .audio import speak
+
+        if not (talk and talk.engine) and (why := speak.problem()):
+            out(f"spoken replies are off: {why}")
+        else:
+            speaker = speak.Speaker(lambda: killswitch.stopped, out, engine=talk and talk.engine)
+            brain.on_say = speaker.say
+            if talk:
+                talk.speaker = speaker
+    from . import overlay as companion
+
+    overlay = talk.overlay if talk else None
+    if not talk and (getattr(args, "overlay", False) or companion.enabled()):
+        overlay = companion.Overlay()
+        if why := await asyncio.to_thread(overlay.start):
+            out(f"on-screen companion is off: {why}")
+    if overlay is not None:
+        brain.on_act = overlay.on_act(dry_run=not live)
+        brain.on_turn = lambda: overlay.state("thinking")
+    if talk:
+        brain.on_turn = lambda: talk.on_turn(brain)
     task_text = args.text
     voice_task = None
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
+            if overlay is not None:
+                overlay.state("listening")
             try:
-                task_text = await _voice_start(args, cfg, decider, brain, out)
+                task_text = await _voice_start(args, cfg, decider, brain, out, speaker)
             except TranscriptionFailed as exc:
                 out(
                     f"speech-to-text failed: {exc}; check the speech-to-text service, its key and the network. Nothing to do"
@@ -1079,14 +1122,35 @@ async def _run_async(args, cfg: Config) -> int:
         brain.note_task_id = request.id
         out(f"task: {task_text}")
         result = await brain.run(task_text)
+        if talk:
+            talk.brain = None  # words from here on are a new request
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
+        raise
+    except asyncio.CancelledError:
+        killswitch.trigger("cancelled")
+        tele.close()
+        tasks.close()
         raise
     else:
         # The planner can activate another task or finish this one explicitly.
         if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
             tasks.done(request.id)
+        if overlay is not None:
+            ended = {"done": ("done", "Dry run done" if not live else ""), "asked": ("paused", "Needs your answer")}
+            overlay.state(*ended.get(result.status, ("error", "")))
+        if speaker is not None:
+            if not speaker.count and result.summary:
+                speaker.say(result.summary)
+            # The input monitor still runs: Esc twice cuts the reply off.
+            await asyncio.to_thread(speaker.finish)
     finally:
+        if talk:
+            talk.brain = None
+        if speaker is not None:
+            speaker.close()
+        if overlay is not None and not talk:
+            overlay.close()
         executor.release_all()
         capturer.stop()
         if monitor:
@@ -1107,6 +1171,10 @@ async def _run_async(args, cfg: Config) -> int:
             + (f": {result.summary}" if result.summary else "")
             + (f" [{result.error}]" if result.error else "")
         )
+    if talk:
+        tele.close()
+        tasks.close()
+        return result
     print(
         "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
         "disp=dispatch app=app response fb=feedback"
@@ -1124,7 +1192,7 @@ async def _run_async(args, cfg: Config) -> int:
     return 0 if result.status in ok else 1
 
 
-async def _voice_start(args, cfg: Config, decider, brain, out):
+async def _voice_start(args, cfg: Config, decider, brain, out, speaker=None):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
@@ -1171,6 +1239,8 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         early=early_enabled(cfg),
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
+    if speaker is not None and not args.voice_file:
+        source = speaker.mute(source)
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 
     async def mic_with_feedback():
@@ -1229,6 +1299,28 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         raise
 
 
+def _confirm_live(args, cfg: Config) -> int:
+    """0 once the user agreed to real input, else the exit code."""
+    cfg.dry_run = False
+    if args.yes_live:
+        return 0
+    print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+    from .safety.terminal import ask_line
+
+    try:
+        answer = ask_line("Type 'live' to continue: ")
+    except EOFError:
+        print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+        return 2
+    except Exception as exc:  # the flush failed: never read keys typed earlier
+        print(f"aborted: could not clear the keys typed before the prompt ({exc})")
+        return 2
+    if answer.strip() != "live":
+        print("aborted")
+        return 2
+    return 0
+
+
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
     # A blank path is falsy below and would quietly fall back to the mic or --text.
@@ -1255,23 +1347,8 @@ def cmd_run(args) -> int:
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
-    if args.live:
-        cfg.dry_run = False
-        if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
-            from .safety.terminal import ask_line
-
-            try:
-                answer = ask_line("Type 'live' to continue: ")
-            except EOFError:
-                print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
-                return 2
-            except Exception as exc:  # the flush failed: never read keys typed earlier
-                print(f"aborted: could not clear the keys typed before the prompt ({exc})")
-                return 2
-            if answer.strip() != "live":
-                print("aborted")
-                return 2
+    if args.live and (code := _confirm_live(args, cfg)):
+        return code
     from .safety.acting import AgentActing
 
     try:
@@ -1279,6 +1356,84 @@ def cmd_run(args) -> int:
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
         return 130
+    except AgentActing as exc:
+        print(f"refusing --live: {exc}", file=sys.stderr)
+        return 2
+
+
+# ------------------------------------------------------------------------ talk
+def cmd_talk(args) -> int:
+    if not args.dialogs:
+        return _talk(args)
+    # Started from a shortcut: its window is minimized and closes at the end,
+    # so what it says last goes in a dialog.
+    import contextlib
+    import io
+
+    from . import talk
+
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(said):
+            code = _talk(args)
+    except Exception as exc:
+        code = 2
+        said.write(f"{type(exc).__name__}: {exc}")
+    if code and code != DECLINED:
+        talk.tell(said.getvalue().strip() or "Freefall could not start.")
+    return code
+
+
+DECLINED = 3  # the user said no to real input: nothing to report
+
+
+def _talk(args) -> int:
+    from . import talk
+    from .audio import local_speech
+
+    if why := talk.problem():
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+    cfg = _config_from_args(args)
+    vendor = _key_vendor(cfg.stt)
+    # A planner on this computer turns hosted speech off by itself (egress.py).
+    off = split_spec(cfg.stt)[0] == "off" and not args.stt
+    if off or (vendor and cfg.api_key(vendor) is None):
+        # One that is already on this computer, and needs no key. The English
+        # one first: the other took "Open Chrome" for Russian.
+        english = cfg.stt_language in ("", "en")
+        order = ("parakeet:v2", "parakeet:v3") if english else ("parakeet:v3",)
+        cfg.stt = next((s for s in order if local_speech.problem(s) is None), cfg.stt)
+    try:
+        talk.parse_key(args.key)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    vendor = _key_vendor(cfg.stt)
+    if split_spec(cfg.stt)[0] == "off" or (vendor and cfg.api_key(vendor) is None):
+        print("error: no speech model is ready. Run: freefall speech-model install parakeet:v2", file=sys.stderr)
+        return 2
+    if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+    if not _vendor_has_key(cfg, cfg.provider):
+        need = KEY_ENV_FOR.get(_key_vendor(cfg.provider) or "", "its key")
+        print(f"error: {cfg.provider} needs {need}", file=sys.stderr)
+        return 2
+    if args.live and args.dialogs:
+        if not talk.allow_live(args.key):
+            return DECLINED
+        cfg.dry_run = False
+        args.yes_live = True
+    elif args.live and (code := _confirm_live(args, cfg)):
+        return code
+    from .safety.acting import AgentActing
+
+    try:
+        return asyncio.run(talk.session(args, cfg, _run_async))
+    except KeyboardInterrupt:
+        print("\nsession ended")
+        return 0
     except AgentActing as exc:
         print(f"refusing --live: {exc}", file=sys.stderr)
         return 2
@@ -1482,6 +1637,17 @@ def build_parser() -> argparse.ArgumentParser:
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    r.add_argument(
+        "--overlay",
+        action="store_true",
+        help="show the on-screen companion (Windows; FREEFALL_OVERLAY=1 does the same)",
+    )
+    r.add_argument(
+        "--speak",
+        action="store_true",
+        help="read replies aloud on this computer, in Telugu or English (needs piper-tts; "
+        "voices: python -m freefall.audio.speak install)",
+    )
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
@@ -1495,6 +1661,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
+
+    t = sub.add_parser("talk", help="hold a key and speak, request after request (Windows)")
+    common(t)
+    t.add_argument("--key", default="ctrl+space", help="the key to hold (default: ctrl+space)")
+    t.add_argument("--provider", help="vendor:model, e.g. anthropic:claude-haiku-5-5")
+    t.add_argument("--decider", help="the safety checker, e.g. local")
+    t.add_argument(
+        "--stt", help="speech-to-text spec (default: the configured one, else parakeet:v2 or v3 if it is here)"
+    )
+    t.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    t.add_argument("--live", action="store_true", help="use the real mouse and keyboard (default: dry run)")
+    t.add_argument("--dialogs", action="store_true", help="ask and report in dialogs, not here (for a shortcut)")
+    t.add_argument("--mute", action="store_true", help="do not read replies aloud")
+    t.add_argument("--no-overlay", action="store_true", help="do not show the on-screen companion")
+    t.add_argument("--no-memory", action="store_true", help="remember nothing after this session ends")
+    t.add_argument("--no-bar", action="store_true", help="do not show the bar with the text box and Stop")
+    t.add_argument("--max-turns", type=int, help="turn limit of one request")
+    t.add_argument("--runs-dir")
+    t.set_defaults(func=cmd_talk, yes_live=False)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)
@@ -1571,7 +1756,7 @@ def build_parser() -> argparse.ArgumentParser:
         "model",
         nargs="?",
         default="parakeet:v3",
-        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+        choices=["parakeet:v3", "parakeet:v2", "canary:180m-flash", "whisper:small", "whisper:turbo"],
     )
     speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -1929,7 +2114,28 @@ def cmd_mcp(args):
     run(args.http)
 
 
+def adopt_saved_env(cfg_names: set[str]) -> None:
+    """Windows: take Freefall's own variables from the user's saved ones when
+    this process lacks them. A terminal opened before the key was saved, or
+    inside an app that was, does not have it. What is set here wins."""
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        for i in range(winreg.QueryInfoKey(key)[1]):
+            name, value, kind = winreg.EnumValue(key, i)
+            if kind == winreg.REG_SZ and (name.upper().startswith("FREEFALL_") or name in cfg_names):
+                os.environ.setdefault(name, value)
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Only as the installed `freefall` command: not for tests or an import.
+    if argv is None and sys.platform == "win32" and Path(sys.argv[0]).stem.lower() == "freefall":
+        from .config import DEFAULT_KEY_ENVS
+
+        try:
+            adopt_saved_env({name for names in DEFAULT_KEY_ENVS.values() for name in names})
+        except OSError:
+            pass
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args) or 0)

@@ -15,7 +15,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, instant, overlay
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -30,7 +30,7 @@ from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import MAX_TYPE_CHARS, quote
+from ..commands import MAX_TYPE_CHARS, Command, parse_line, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
@@ -42,7 +42,7 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines
+from . import local_live, routines
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -272,6 +272,14 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        # Opt-in real input for an MCP session with no app (local_live.py).
+        self.local_live = None
+        self.observed = None  # the frame the MCP client last looked at
+        # The on-screen companion for a session with no app (overlay.py).
+        self.overlay = overlay.Overlay() if self.local and overlay.enabled() else None
+        if self.local and local_live.enabled():
+            self.local_live = local_live.LocalLive(self.end_local_live)
+            self.modes.add("drive")
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -415,6 +423,9 @@ class Session:
     async def label(self, value):
         if value in ("Paused", "Listening"):
             self.held.clear()
+        if self.overlay is not None:
+            states = {"Thinking": "thinking", "Working": "working", "Paused": "paused", "Waiting for you": "paused"}
+            self.overlay.state(states.get(value, "idle"), value if value == "Waiting for you" else "")
         if value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
@@ -434,6 +445,19 @@ class Session:
         future = self.pending.get(key)
         if future and not future.done():
             future.set_result(value)
+
+    def end_local_live(self):
+        """Real input is over (Esc twice, set_mode, close): back to dry-run,
+        and drive needs the user's Yes again."""
+        if self.local_live is not None:
+            self.local_live.stop()
+        self.consent = False
+        if self.local and self.mode == "drive":
+            self.mode = "dry-run"
+
+    def _capture_lost(self):  # on the capture thread
+        if self.local_live is not None:
+            self.local_live.lost("screen capture failed")
 
     def validate_mode(self, mode):
         if mode not in MODES or mode not in self.modes:
@@ -1030,6 +1054,8 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if self.overlay is not None:
+            b.on_act = self.overlay.on_act(dry_run=self.mode == "dry-run")
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
@@ -1702,6 +1728,9 @@ class Session:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)
+            cleanup.callback(self.end_local_live)
+            if self.overlay is not None:
+                cleanup.callback(self.overlay.close)
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
@@ -1711,9 +1740,59 @@ class Session:
                     await self.warming
             await self.stop(False)
 
+    async def _set_local_mode(self, mode):
+        if mode == "drive" and self.mode == "drive" and self.local_live.active:
+            return
+        self.end_local_live()
+        if mode == "drive":
+            # A job, so freefall_stop ends the wait and a second request is busy.
+            self.job = asyncio.create_task(self.local_live.start())
+            try:
+                await self.job
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                raise ValueError("interrupted") from None
+            self.consent = True
+            await asyncio.sleep(self.local_live.settle_s)  # the dialog leaves the screen
+        self.validate_mode(mode)
+        self.mode = mode
+
+    async def _act_local_live(self, lines):
+        """One batch of real input. Nothing stays held after it: the next
+        batch gets a new executor that would not know about a held key."""
+        live = self.local_live
+        if not live.active:
+            self.end_local_live()
+            raise ValueError("real input ended; set_mode drive asks the user again")
+        if self.observed is None:
+            raise ValueError("call freefall_observe first: coordinates are pixels of the frame it returns")
+        if not await live.wait_idle():
+            raise ValueError("the user is using the mouse or keyboard; nothing ran")
+        if live.focus is not None:
+            # Claude's own window comes forward between two calls.
+            await asyncio.to_thread(live.focus.restore)
+        commands = [parse_line(line) for line in lines]
+        live.batch_ok = False
+        if any(isinstance(c, Command) and local_live.unseen(c) for c in commands) and not await live.review(lines):
+            raise ValueError("the user did not allow this batch, or its window did not come back; nothing ran")
+        b = self.brain()
+        b.executor.user_event_count = lambda: b.takeovers
+        live.brain = b
+        try:
+            done = await b.raw(lines)
+            await asyncio.sleep(live.settle_s)
+            return done
+        finally:
+            live.brain = None
+            live.batch_ok = False
+            b.executor.release_all()
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
+            if (args.get("mode") or self.mode) == "drive":
+                raise ValueError("without the app, drive mode runs freefall_act lines only")
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
@@ -1729,7 +1808,10 @@ class Session:
                 max_edge=self.cfg.max_edge,
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+                on_capture_lost=self._capture_lost,
             ).start()
+        if self.overlay is not None and op in ("act", "run_task"):
+            await asyncio.to_thread(self.overlay.start)
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
         if op in ("act", "observe", "decide") and self.frames_held is not None:
@@ -1740,7 +1822,12 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 await self.fresh()
-                f = self.ring.newest()
+                live = self.local_live
+                if live is not None and live.active and live.focus is not None and live.focus.target is not None:
+                    # Show the window the next batch will act in, unless the user is busy.
+                    if live.monitor.idle_for() >= live.idle_s and await asyncio.to_thread(live.focus.restore):
+                        await asyncio.sleep(live.settle_s)
+                f = self.observed = self.ring.newest()
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
@@ -1760,6 +1847,9 @@ class Session:
                 return self.describe_mcp(t)
             case "set_mode":
                 self.idle()
+                if self.local_live is not None:
+                    await self._set_local_mode(args["mode"])
+                    return dict(mode=self.mode)
                 self.validate_mode(args["mode"])
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
@@ -1785,6 +1875,8 @@ class Session:
 
                 async def act():
                     await self.fresh()
+                    if self.local and self.mode == "drive":
+                        return await self._act_local_live(args["lines"])
                     return await self.brain().raw(args["lines"])
 
                 self.job = asyncio.create_task(act())

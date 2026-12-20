@@ -95,6 +95,13 @@ local-stt = [
   "humanfriendly==10.1; python_version >= '3.12' and python_version < '3.14'",
   "packaging==26.4; python_version >= '3.12' and python_version < '3.14'",
 ]
+# The windows of Freefall.exe and the bar of `freefall talk` on Windows
+# (ui_win.py). Both MIT; packaging is customtkinter's.
+app = [
+  "customtkinter==6.0.0; sys_platform == 'win32'",
+  "darkdetect==0.8.0; sys_platform == 'win32'",
+  "packaging==26.4; sys_platform == 'win32'",
+]
 # coverage: the CI gate's coverage floor (make ci-python); no dependencies of its own.
 dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", "pygments==2.21.0",
        "coverage==7.18.0"]
@@ -108,7 +115,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # tested_models.json: the providers catalog. update_keys.json: public keys that
 # sign the update manifest (design: src/freefall/update.py).
-freefall = ["tested_models.json", "update_keys.json", "model_picks.json"]
+freefall = ["tested_models.json", "update_keys.json", "model_picks.json", "freefall.ico"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
