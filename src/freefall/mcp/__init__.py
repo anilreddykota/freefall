@@ -9,14 +9,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.server import Settings
-from mcp.types import ImageContent, TextContent
+from mcp.types import ClientCapabilities, ElicitationCapability, ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import load_config
 from ..server import Session, socket_path
+from ..server.local_live import ASK_ENV, asks_client
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
@@ -53,9 +54,29 @@ class Decision(BaseModel):
     levels: int | None = Field(None, ge=2, le=10)
 
 
+def ask_in(session):
+    """Put a question to the person who uses this MCP client, in its own window
+    (elicitation). Only a label picked there comes back; anything else is None."""
+
+    async def ask(text: str, labels: list[str]) -> str | None:
+        if not session.check_client_capability(ClientCapabilities(elicitation=ElicitationCapability())):
+            raise ValueError(
+                "this needs the user's permission, and this MCP client cannot show them a question. Tell the user: "
+                f"without {ASK_ENV}=client in the Freefall server's environment, Windows dialogs ask instead"
+            )
+        answer = {"type": "string", "title": "Your answer", "enum": labels}
+        schema = {"type": "object", "properties": {"answer": answer}, "required": ["answer"]}
+        result = await session.elicit_form(text, schema)
+        picked = (result.content or {}).get("answer") if result.action == "accept" else None
+        return picked if picked in labels else None
+
+    return ask
+
+
 class Bridge:
     def __init__(self):
         self.local = None
+        self.ask = None  # ask_in() of the client that called last
 
     async def close(self):
         if self.local:
@@ -108,6 +129,8 @@ class Bridge:
                 return response["value"]
         if not self.local:
             self.local = Session(load_config())
+        if self.local.local_live is not None:
+            self.local.local_live.client = self.ask
         return await self.local.call(op, **args)
 
 
@@ -132,6 +155,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         lifespan=None if http else lifespan,
     )
 
+    def asking(ctx: Context) -> None:
+        bridge.ask = ask_in(ctx.session) if asks_client() else None
+
     @m.tool()
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label and task states."""
@@ -148,9 +174,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         mode: Mode | None = None,
         provider: str | None = None,
         decider: str | None = None,
+        ctx: Context = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
         without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        asking(ctx)
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -171,16 +199,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
+    async def freefall_act(lines: list[str], ctx: Context) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are
         pixels of the latest freefall_observe JPEG. In drive mode without the app, observe before each
         batch. Start with `open "App name"` alone to open or switch to an app: it then stays the window
         you work in and is put back in front for every observe and batch (do not click the taskbar).
         Put a whole step in one batch, since a batch that types asks the user once, for up to a minute."""
+        asking(ctx)
         return await bridge.call("act", lines=lines)
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
+    async def freefall_point(instruction: str, ctx: Context) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
@@ -190,6 +219,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             # as "invalid command batch", which names neither the tool nor the argument.
             raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+        asking(ctx)
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 
     @m.tool()
@@ -203,9 +233,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("stop")
 
     @m.tool()
-    async def freefall_set_mode(mode: Mode) -> dict:
+    async def freefall_set_mode(mode: Mode, ctx: Context) -> dict:
         """Select a supported input mode while idle. Only the user can grant drive consent: in the app,
-        or (Windows without the app, server started with FREEFALL_MCP_LIVE=1) in a dialog on their screen."""
+        or (Windows without the app, server started with FREEFALL_MCP_LIVE=1) in a dialog on their screen
+        or a question in their MCP client. Never ask for it in chat instead: a yes there does not count."""
+        asking(ctx)
         return await bridge.call("set_mode", mode=mode)
 
     return m

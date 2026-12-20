@@ -22,11 +22,8 @@ MODELS = [
 SPEECH = "parakeet:v2"
 TITLE = "Freefall setup"
 WIDTH = 560
+HOLD_KEYS = ["Ctrl+Space", "Ctrl+Shift+Space", "Alt+Shift+Space", "F8", "F9", "F10"]
 CLOSED = 5  # exit code: the user closed it without finishing
-
-
-def data_folder() -> Path:
-    return Path(os.environ.get("FREEFALL_DATA_DIR") or Path.home() / ".freefall")
 
 
 def provider_now(data_dir: Path) -> str:
@@ -34,6 +31,17 @@ def provider_now(data_dir: Path) -> str:
 
     # A choice made in the window wins: else changing it there would do nothing.
     return settings.load(data_dir).get("provider") or os.environ.get("FREEFALL_PROVIDER") or DEFAULT_PROVIDER
+
+
+def key_now(data_dir: Path) -> str:
+    from .talk import KEY, parse_key
+
+    key = str(settings.load(data_dir).get("key") or KEY)
+    try:
+        parse_key(key)
+    except ValueError:
+        return KEY
+    return key
 
 
 def speech_ready() -> bool:
@@ -124,8 +132,8 @@ def run(first: bool = False) -> bool:
         user32.SetForegroundWindow(open_one)
         return False
 
-    data_dir = data_folder()
-    ui.theme()
+    data_dir = settings.data_folder()
+    ui.theme(data_dir)
     root = ctk.CTk(fg_color=ui.PAGE)
     root.withdraw()
     root.title(TITLE)
@@ -144,12 +152,12 @@ def run(first: bool = False) -> bool:
         kw = {"justify": "left", "anchor": "w", "wraplength": WIDTH - 88, "height": 20, **kw}
         return ctk.CTkLabel(parent, text=text, font=ui.font(size, weight), text_color=colour, **kw)
 
-    def card(number: int, title: str):
-        box = ctk.CTkFrame(body, fg_color=ui.CARD, corner_radius=12)
+    def card(page: str, number: int, title: str):
+        box = ctk.CTkFrame(body if first else pages[page], fg_color=ui.CARD, corner_radius=12)
         box.pack(fill="x", pady=(0, 10))
         inside = ctk.CTkFrame(box, fg_color="transparent")
         inside.pack(fill="x", padx=16, pady=12)
-        words(inside, f"{number}.  {title}", 15, ui.TEXT, "bold").pack(fill="x", pady=(0, 6))
+        words(inside, f"{number}.  {title}" if first else title, 15, ui.TEXT, "bold").pack(fill="x", pady=(0, 6))
         return inside
 
     sky = ctk.CTkLabel(root, text="", cursor="hand2")
@@ -171,10 +179,48 @@ def run(first: bool = False) -> bool:
     body = ctk.CTkFrame(root, fg_color="transparent")
     body.pack(fill="both", expand=True, padx=28, pady=(14, 18))
     words(body, "Set up Freefall" if first else "Settings", 24, ui.TEXT, "bold", height=32).pack(fill="x")
-    words(body, "Hold Ctrl+Space, say what you want, and it does it on your screen.", 14).pack(fill="x", pady=(0, 12))
+    words(body, f"Hold {key_now(data_dir).title()}, say what you want, and it does it on your screen.", 14).pack(
+        fill="x", pady=(0, 12)
+    )
+    pages: dict = {}
+    if not first:
+        names_of = ["Model", "Voice", "Look", "General"]
+        tabs = ctk.CTkSegmentedButton(body, values=names_of, command=lambda p: pages[p].tkraise())
+        tabs.configure(font=ui.font(13), height=34, fg_color=ui.QUIET, unselected_color=ui.QUIET, text_color=ui.TEXT)
+        tabs.configure(unselected_hover_color=ui.QUIET_HOVER, selected_hover_color=ui.BRAND_HOVER)
+        tabs.configure(selected_color=ui.BRAND)
+        tabs.set("Model")
+        tabs.pack(fill="x", pady=(0, 12))
+        stack = ctk.CTkFrame(body, fg_color="transparent")  # all in one place: the window keeps its size
+        stack.pack(fill="both", expand=True)
+        stack.grid_columnconfigure(0, weight=1)
+        for page in reversed(names_of):
+            pages[page] = ctk.CTkFrame(stack, fg_color=ui.PAGE, corner_radius=0)
+            pages[page].grid(row=0, column=0, sticky="nsew")
+
+    picks: dict = {}
+
+    def choice(parent, name: str, label: str, labels: dict[str, str], now: str, note: str = "") -> None:
+        """One setting: its label, and its values side by side."""
+        line = ctk.CTkFrame(parent, fg_color="transparent")
+        line.pack(fill="x", pady=4)
+        text = ctk.CTkFrame(line, fg_color="transparent")
+        text.pack(side="left")
+        words(text, label, 13, ui.TEXT, wraplength=0).pack(anchor="w")
+        if note:
+            words(text, note, 11, wraplength=220, height=16).pack(anchor="w")
+        seg = ctk.CTkSegmentedButton(line, values=list(labels.values()), font=ui.font(13), height=30)
+        seg.configure(fg_color=ui.QUIET, unselected_color=ui.QUIET, unselected_hover_color=ui.QUIET_HOVER)
+        seg.configure(selected_color=ui.BRAND, selected_hover_color=ui.BRAND_HOVER, text_color=ui.TEXT)
+        seg.set(labels.get(now, next(iter(labels.values()))))
+        seg.pack(side="right")
+        picks[name] = lambda: next(v for v, shown in labels.items() if shown == seg.get())
+
+    def saved(name: str) -> str:
+        return settings.pref(data_dir, name)
 
     # 1. The model and its key.
-    model = card(1, "Pick a model")
+    model = card("Model", 1, "Pick a model")
     row = ctk.CTkFrame(model, fg_color="transparent")
     row.pack(fill="x")
     menu = ctk.CTkOptionMenu(
@@ -204,7 +250,7 @@ def run(first: bool = False) -> bool:
     show_key()
 
     # 2. The speech model.
-    speech = card(2, "Understand your voice")
+    speech = card("Voice", 2, "Understand your voice")
     speech_note = words(speech)
     speech_note.pack(fill="x")
     speech_row = ctk.CTkFrame(speech, fg_color="transparent")
@@ -252,7 +298,7 @@ def run(first: bool = False) -> bool:
     show_speech()
 
     # 3. Shortcuts.
-    start = card(3, "How it runs")
+    start = card("General", 3, "How it runs")
     boxes = {}
     for folder, text in (("Desktop", "Icon on the desktop"), ("Startup", "Start when I sign in to Windows")):
         boxes[folder] = ctk.BooleanVar(value=shortcut(folder).exists() or (first and folder == "Desktop"))
@@ -260,19 +306,40 @@ def run(first: bool = False) -> bool:
         switch.configure(progress_color=ui.BRAND, button_color="#ffffff", button_hover_color="#ffffff")
         switch.pack(anchor="w", pady=2)
 
-    pace = ctk.CTkFrame(start, fg_color="transparent")
-    if not first:  # kept short enough for a small laptop screen
-        pace.pack(fill="x", pady=(6, 0))
-    words(pace, "Speed", 13, ui.TEXT, wraplength=0).pack(side="left", padx=(0, 12))
-    fast = settings.load(data_dir).get("speed") == "fastest"
-    speed = ctk.CTkSegmentedButton(pace, values=["Normal", "Fastest"], font=ui.font(13), height=30)
-    speed.configure(fg_color=ui.QUIET, unselected_color=ui.QUIET, unselected_hover_color=ui.QUIET_HOVER)
-    speed.configure(selected_color=ui.BRAND, selected_hover_color=ui.BRAND_HOVER, text_color=ui.TEXT)
-    speed.set("Fastest" if fast else "Normal")
-    speed.pack(side="left")
+    if not first:
+        on_off = {"on": "On", "off": "Off"}
+        talking = card("Voice", 0, "Talking to Freefall")
+        line = ctk.CTkFrame(talking, fg_color="transparent")
+        line.pack(fill="x", pady=4)
+        words(line, "Key to hold", 13, ui.TEXT, wraplength=0).pack(side="left")
+        hold = ctk.StringVar(value=key_now(data_dir).title())
+        keys = ctk.CTkOptionMenu(line, variable=hold, values=HOLD_KEYS, width=170, height=30, corner_radius=8)
+        keys.configure(font=ui.font(13), dropdown_font=ui.font(13), text_color=ui.TEXT, fg_color=ui.QUIET)
+        keys.configure(button_color=ui.QUIET, button_hover_color=ui.QUIET_HOVER)
+        keys.pack(side="right")
+        picks["key"] = lambda: hold.get().lower()
+        note = "The microphone is open from the start"
+        choice(talking, "hands", "Start hands-free", on_off, saved("hands"), note)
+        replies = card("Voice", 0, "Its replies")
+        choice(replies, "voice", "Read aloud", on_off, saved("voice"))
+        choice(replies, "pace", "Reading speed", {"slow": "Slow", "normal": "Normal", "fast": "Fast"}, saved("pace"))
+        look = card("Look", 0, "Windows")
+        choice(look, "theme", "Theme", {"system": "As Windows", "light": "Light", "dark": "Dark"}, saved("theme"))
+        sizes = {"small": "Small", "normal": "Normal", "large": "Large"}
+        choice(look, "text", "Text size of conversations", sizes, saved("text"))
+        resting = card("Look", 0, "On the desktop")
+        note = "Sleeps at the edge of the screen between requests"
+        choice(resting, "cat", "The cat", on_off, saved("cat"), note)
+        bar = "mini" if settings.load(data_dir).get("bar") == "mini" else "full"
+        choice(resting, "bar", "Bar at the start", {"full": "Full", "mini": "Mini"}, bar)
+        speed = "fastest" if settings.load(data_dir).get("speed") == "fastest" else "normal"
+        choice(start, "speed", "Speed of its work", {"normal": "Normal", "fastest": "Fastest"}, speed)
+        kept = card("General", 0, "Conversations")
+        days = {"7": "7 days", "30": "30 days", "90": "90 days", "always": "Always"}
+        choice(kept, "keep", "Keep them for", days, saved("keep"), "Unused ones older than this are deleted")
 
     words(
-        body,
+        body if first else model,
         "While it works, Freefall sends pictures of your screen and your request to the model you pick. "
         "The key is kept in the Windows Credential Manager.",
         12,
@@ -280,14 +347,14 @@ def run(first: bool = False) -> bool:
     ).pack(fill="x", pady=(2, 10))
     foot = ctk.CTkFrame(body, fg_color="transparent")
     foot.pack(fill="x")
-    end = words(foot, "" if first else "Used the next time Freefall starts.", wraplength=WIDTH - 220)
+    end = words(foot, "" if first else "Used from your next request.", wraplength=WIDTH - 220)
     end.pack(side="left", fill="x", expand=True)
 
     def finish() -> None:
         v, _ = vendor()
         if v != vendor_now:
             settings.save(data_dir, provider=DEFAULT_PING_MODELS[v])
-        settings.save(data_dir, speed=speed.get().lower())
+        settings.save(data_dir, **{name: pick() for name, pick in picks.items()})
         for folder, on in boxes.items():
             if on.get() != shortcut(folder).exists() or on.get():
                 set_shortcut(folder, on.get())
@@ -336,7 +403,7 @@ def run(first: bool = False) -> bool:
     x, y = (root.winfo_screenwidth() - wide) // 2, max(0, (root.winfo_screenheight() - high) // 3)
     root.wm_geometry(f"+{x}+{y}")
     # customtkinter hides it again as its loop starts: show it from inside.
-    root.after(10, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+    root.after(10, lambda: ui.front(root))
     root.mainloop()
     return done["ok"]
 

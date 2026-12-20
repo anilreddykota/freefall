@@ -21,11 +21,12 @@ from test_unreadable_reply_retry import Planner, turn_of
 REQ = httpx.Request("POST", "https://api.example.com/v1/chat")
 
 
-def run(*replies, max_turns=4, stop_during_wait=False):
+def run(*replies, max_turns=4, stop_during_wait=False, retry_empty=False):
     brain, _, backend, _ = _live(
         "", decider=FakeDecider({"risk": 0, "step_done": 0.99}), max_turns=max_turns, early_done_threshold=None
     )
     brain.provider = Planner(*replies)
+    brain.retry_empty = retry_empty
     waits: list[float] = []
 
     async def no_wait(s):
@@ -182,3 +183,12 @@ def test_the_turn_planned_again_still_gets_the_feedback_of_the_turn_before():
     assert said in failed, "turn 2 is told what went wrong in turn 1"
     assert said in retried, "and so is the same turn planned again"
     assert turn_of(provider.calls[1]) == turn_of(provider.calls[2])
+
+
+def test_a_session_asks_once_more_after_an_empty_reply():
+    empty = ProviderError("the planner returned no text")
+    result, provider, backend, waits = run(empty, "click 100 200\n", max_turns=1, retry_empty=True)
+    assert len(provider.calls) == 2 and _clicks(backend) == 1 and waits == [0.2]
+    assert result.status != "error", result.error
+    result, provider, _, _ = run(empty, empty, "click 1 1\n", retry_empty=True)
+    assert len(provider.calls) == 2 and result.status == "error"

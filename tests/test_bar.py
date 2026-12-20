@@ -7,6 +7,8 @@ import io
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from freefall.act.windows_apps import Focus
 from freefall.bar import Bar, Screen
 from freefall.bar_win import MAX_NOTE, note_of
@@ -136,3 +138,27 @@ def test_the_steps_of_a_request():
     s.show("done", "", 13)
     s.show("working", "late", 14)
     assert s.lines() == [('Opening "Notepad"', "1.5 s", True)] and s.state == "done" and s.clock(99) == "0:03"
+
+
+@pytest.mark.parametrize(
+    "x, bottom, left, top",
+    [
+        (100, 900, 100, 800),
+        (1900, 900, 1500, 800),  # past the right edge
+        (-300, 50, 0, 0),
+        (3000, 2000, 1500, 940),  # on a screen that is gone
+    ],
+)
+def test_the_bar_stays_on_the_screen(x, bottom, left, top):
+    from freefall.bar_win import fit
+
+    assert fit(x, bottom, 500, 100, (0, 0, 2000, 1040)) == (left, top)
+
+
+def test_a_bar_that_goes_away_says_so():
+    from freefall.bar import Bar
+
+    bar, gone = Bar(), []
+    bar.on_closed = lambda: gone.append(True)
+    bar._read([])
+    assert gone == [True]

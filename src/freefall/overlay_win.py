@@ -6,6 +6,13 @@ of screen captures; when Windows cannot leave it out it is not shown, since
 the model would see it. Commands arrive as JSON lines on stdin:
 
     {"state": "thinking", "label": "Thinking"}   {"fly": [x, y], "label": "Click"}
+    {"rest": null}   {"rest": [x, y]}   {"awake": true}
+
+With "rest" it is a cat at the screen edge (cat.py) while nothing goes on; the
+point is where it was left, null the middle of the right edge, false: it is
+not shown then. It can be
+dragged along the edges. On stdout, after "ready": {"rest": [x, y]} when it was
+moved, {"clicked": true}.
 
 End of input closes it, after a moment when the last state was done or error.
 """
@@ -22,9 +29,13 @@ import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from . import cat
+
 FLY_S = 0.35
 LINGER_S = 1.6  # how long done and error stay after the run ended
 IDLE_HIDE_S = 20.0
+REST_S = 2.5  # how long done and error stay before it goes to its place
+BREATH_S = 4.0
 FPS = 60
 PHASES = 24  # animation steps per cycle
 CYCLE_S = 1.2
@@ -71,6 +82,8 @@ def _drop(k: float, grow: float = 0.0):
 
 def render(state: str, label: str, phase: int, scale: float) -> Image.Image:
     """One frame, RGBA, SIZE times `scale`. `phase` is 0..PHASES-1."""
+    if state in cat.EDGES:
+        return cat.render(state, label == "awake", phase / PHASES, scale)
     k = scale * SS
     size = (round(SIZE[0] * k), round(SIZE[1] * k))
     cx, cy = CENTRE[0] * k, CENTRE[1] * k
@@ -188,6 +201,12 @@ class Companion:
         self.start = self.at
         self.target: tuple[float, float] | None = None
         self.fly_t = now
+        self.rests = False  # it has a place at an edge, and goes there
+        self.place: tuple | None = None  # where that is, None for the default
+        self.perch = ("right", (0, 0))  # the edge and the spot on it
+        self.awake = False
+        self.sits = False  # it got there: it is the cat now
+        self.shy = False  # it has no cat: it is gone while nothing goes on
 
     def command(self, msg: dict, now: float, pointer=None) -> None:
         state = msg.get("state")
@@ -196,13 +215,39 @@ class Companion:
             self.label = str(msg.get("label") or LABELS.get(state, ""))
             if state in ("idle", "listening"):
                 self.target = None  # back to the user's pointer
+        if "rest" in msg:
+            at = msg["rest"]
+            fine = isinstance(at, list) and len(at) == 2 and all(type(v) in (int, float) for v in at)
+            self.rests, self.place = True, tuple(at) if fine else None
+            self.shy = at is False
+        if "awake" in msg:
+            self.awake = bool(msg["awake"])
         fly = msg.get("fly")
         if isinstance(fly, list) and len(fly) == 2 and all(type(v) in (int, float) for v in fly):
             self.start, self.fly_t = self.at, now
             self.target = (float(fly[0]), float(fly[1]))
 
+    def settle(self, area) -> None:
+        """Its place on the screen as it is now (a screen may have gone)."""
+        left, top, right, bottom = area
+        self.perch = cat.snap(self.place or (right, (top + bottom) / 2), area)
+
+    def resting(self, now: float) -> bool:
+        if not self.rests:
+            return False
+        return self.state == "idle" or (self.state in ("done", "error") and now - self.since > REST_S)
+
     def step(self, now: float, pointer: tuple[int, int]) -> tuple[int, int]:
         """The screen point of the tip now."""
+        if self.resting(now):
+            spot = self.perch[1]
+            if not self.sits:
+                self.at = tuple(a + (b - a) * 0.2 for a, b in zip(self.at, spot))
+                self.sits = math.dist(self.at, spot) < 12 * self.scale
+            if self.sits:
+                self.at = (float(spot[0]), float(spot[1]))
+            return round(self.at[0]), round(self.at[1])
+        self.sits = False
         if self.target is not None:
             u = min(1.0, max(0.0, (now - self.fly_t) / FLY_S))
             e = u * u * (3 - 2 * u)
@@ -214,9 +259,14 @@ class Companion:
         return round(self.at[0]), round(self.at[1])
 
     def visible(self, now: float) -> bool:
-        return self.state != "idle" or now - self.since < IDLE_HIDE_S
+        if self.shy and self.resting(now):
+            return False
+        return self.rests or self.state != "idle" or now - self.since < IDLE_HIDE_S
 
     def frame(self, now: float) -> tuple[str, str, int]:
+        if self.sits:
+            breath = 0 if self.awake else int(now / BREATH_S * PHASES) % PHASES
+            return self.perch[0], "awake" if self.awake else "", breath
         phase = int(now / CYCLE_S * PHASES) % PHASES if self.state in ANIMATED else 0
         return self.state, self.label, phase
 
@@ -238,6 +288,9 @@ def run() -> int:
         _fields_ += [("compression", w.DWORD), ("image", w.DWORD), ("x", w.LONG), ("y", w.LONG)]
         _fields_ += [("used", w.DWORD), ("important", w.DWORD)]
 
+    class MONITOR(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("all", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
     def api(dll, name, result, *args):
         f = getattr(dll, name)
         f.restype, f.argtypes = result, args
@@ -255,6 +308,12 @@ def run() -> int:
     dispatch = api(user32, "DispatchMessageW", ctypes.c_ssize_t, P(w.MSG))
     update = api(user32, "UpdateLayeredWindow", w.BOOL, w.HWND, w.HDC, P(w.POINT), P(w.SIZE), w.HDC, P(w.POINT),
                  w.DWORD, P(BLEND), w.DWORD)  # fmt: skip
+    get_long = api(user32, "GetWindowLongW", w.LONG, w.HWND, ctypes.c_int)
+    set_long = api(user32, "SetWindowLongW", w.LONG, w.HWND, ctypes.c_int, w.LONG)
+    capture = api(user32, "SetCapture", w.HWND, w.HWND)
+    release = api(user32, "ReleaseCapture", w.BOOL)
+    key_state = api(user32, "GetKeyState", ctypes.c_short, ctypes.c_int)
+    near = api(user32, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
     memory_dc = api(gdi32, "CreateCompatibleDC", w.HDC, w.HDC)
     section = api(gdi32, "CreateDIBSection", w.HBITMAP, w.HDC, P(HEADER), w.UINT, P(ctypes.c_void_p), w.HANDLE, w.DWORD)
     select = api(gdi32, "SelectObject", w.HGDIOBJ, w.HDC, w.HGDIOBJ)
@@ -263,7 +322,7 @@ def run() -> int:
     width, height = round(SIZE[0] * scale), round(SIZE[1] * scale)
     LAYERED, TRANSPARENT, TOPMOST, TOOLWINDOW, NOACTIVATE = 0x80000, 0x20, 0x8, 0x80, 0x8000000
     hwnd = create(LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE, "Static", "Freefall companion",
-                  0x80000000, 0, 0, width, height, None, None, None, None)  # fmt: skip
+                  0x80000000 | 0x100, 0, 0, width, height, None, None, None, None)  # fmt: skip
     if not hwnd:
         print(f"no window (Windows error {ctypes.get_last_error()})", flush=True)
         return 1
@@ -295,16 +354,40 @@ def run() -> int:
         p = w.POINT()
         return (p.x, p.y) if cursor(ctypes.byref(p)) else (0, 0)
 
+    info = api(user32, "GetMonitorInfoW", w.BOOL, w.HANDLE, P(MONITOR))
+
+    def area(point) -> tuple[int, int, int, int]:
+        """The screen nearest to a point, without its taskbar."""
+        m = MONITOR(ctypes.sizeof(MONITOR))
+        info(near(w.POINT(round(point[0]), round(point[1])), 2), ctypes.byref(m))
+        return m.work.left, m.work.top, m.work.right, m.work.bottom
+
+    def full_screen() -> bool:
+        """A film, a game or a presentation fills the screen."""
+        state = ctypes.c_int()
+        ctypes.WinDLL("shell32").SHQueryUserNotificationState(ctypes.byref(state))
+        return state.value in (2, 3, 4)
+
+    def touchable(on: bool) -> None:
+        style = get_long(hwnd, -20)
+        set_long(hwnd, -20, style & ~TRANSPARENT if on else style | TRANSPARENT)
+
     c = Companion(scale, time.monotonic(), pointer())
     print("ready", flush=True)
     tip = (round(TIP[0] * scale), round(TIP[1] * scale))
     drawn = placed = closing = None
-    shown = False
+    shown = solid = away = False
+    looked = float("-inf")  # when the screen was last checked
+    held = None  # where the button went down on the cat
+    moved = False
     frames = Frames(scale)
     msg = w.MSG()
     while True:
         now = time.monotonic()
         while peek(ctypes.byref(msg), None, 0, 0, 1):
+            if msg.message == 0x201 and c.sits:  # WM_LBUTTONDOWN
+                held, moved = pointer(), False
+                capture(hwnd)
             dispatch(ctypes.byref(msg))
         while not inbox.empty():
             m = inbox.get()
@@ -314,23 +397,47 @@ def run() -> int:
                 c.command(m, now)
         if closing is not None and now >= closing:
             return 0
+        if held is not None:
+            here = pointer()
+            moved = moved or math.dist(here, held) > 6 * scale
+            if moved and c.sits:
+                c.place = here
+                c.settle(area(here))
+            if key_state(1) >= 0 or not c.sits:  # let go, or there is work
+                release()
+                held = None
+                if moved:
+                    c.place = c.perch[1]
+                    print(json.dumps({"rest": list(c.place)}), flush=True)
+                else:
+                    print(json.dumps({"clicked": True}), flush=True)
+        elif c.rests and now - looked > 1:
+            looked = now
+            c.settle(area(c.place or (0, 0)))
+            away = full_screen()
         x, y = c.step(now, pointer())
-        frame, visible = c.frame(now), c.visible(now)
+        if c.sits != solid:
+            solid = c.sits
+            touchable(solid)
+        frame, visible = c.frame(now), c.visible(now) and not (c.sits and away)
         if visible:
             at = w.POINT(x - tip[0], y - tip[1])
+            if c.sits:
+                at = w.POINT(*cat.origin(*c.perch, width, height))
             if frame != drawn and (pixels := frames.get(frame)) is not None:
                 ctypes.memmove(bits, pixels, width * height * 4)
                 size, zero, blend = w.SIZE(width, height), w.POINT(0, 0), BLEND(0, 0, 255, 1)
                 update(hwnd, None, ctypes.byref(at), ctypes.byref(size), dc, ctypes.byref(zero), 0,
                        ctypes.byref(blend), 2)  # fmt: skip
                 drawn, placed = frame, (x, y)
-            elif (x, y) != placed:
+            elif (x, y) != placed and drawn is not None and (drawn[0] in cat.EDGES) == c.sits:
                 place(hwnd, w.HWND(-1), at.x, at.y, 0, 0, 0x1 | 0x10)  # topmost, same size, no focus
                 placed = (x, y)
         if visible != shown and (drawn is not None or not visible):
             show(hwnd, 8 if visible else 0)  # shown without taking focus
             shown = visible
-        time.sleep(1 / FPS if visible else 0.1)
+        calm = c.sits and held is None
+        time.sleep(0.1 if not visible else 1 / 20 if calm else 1 / FPS)
 
 
 if __name__ == "__main__":

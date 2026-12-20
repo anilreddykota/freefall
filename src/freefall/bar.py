@@ -21,6 +21,7 @@ class Bar(Overlay):
     def __init__(self, on_event=lambda msg: None):
         super().__init__()
         self.on_event = on_event  # called on the reader thread: submit, stop, quit
+        self.on_closed = None  # called on the reader thread when its window is gone
         self.pid = 0  # its window's process
         self.rect: list[int] | None = None
         self.through = False
@@ -45,6 +46,8 @@ class Bar(Overlay):
         self._process = None
         for waiting in list(self._answers.values()):  # it closed: no answer will come
             waiting.put(CLOSED)
+        if self.on_closed is not None:
+            self.on_closed()
 
     def reply(self, yes: bool) -> None:
         """Press the first button, or the default, of the question that is open."""
@@ -136,7 +139,19 @@ class Screen:
         if self.bar is not None:
             self.bar.send(heard=text)
 
+    def speaking(self, on: bool) -> None:
+        """It reads a reply aloud: Stop stays there for it."""
+        if self.bar is not None:
+            self.bar.send(speaking=on)
+
+    def rest(self) -> None:
+        """Nothing goes on: the companion goes to its place."""
+        if self.companion is not None:
+            self.companion.state("idle")
+
     def hands(self, on: bool) -> None:
+        if self.companion is not None:
+            self.companion.send(awake=on)
         if self.bar is not None:
             self.bar.send(hands=on)
 

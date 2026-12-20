@@ -14,6 +14,9 @@ from .gate import ChangeGate, encode_jpeg
 from .ring import FrameRing
 
 
+BLOCKED_S = 180.0
+
+
 class Capturer:
     """Grabs the chosen display at up to `fps`, keeps changed (or heartbeat)
     frames, encodes them to JPEG and pushes them into a FrameRing."""
@@ -31,6 +34,7 @@ class Capturer:
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
         on_capture_lost: Callable[[], None] | None = None,
+        blocked: Callable[[], bool] | None = None,
     ):
         self.backend = backend
         self.display = display
@@ -42,6 +46,11 @@ class Capturer:
         self.gate = gate or ChangeGate()
         self.on_frame = on_frame
         self.on_capture_lost = on_capture_lost
+        # Is the screen out of reach only for now (Windows' permission prompt)?
+        # Then a failed grab is not a lost capture, for BLOCKED_S at most.
+        self.blocked = blocked
+        self._blocked_at = float("-inf")
+        self.held: tuple[str, float] | None = None  # (why, since when) there are no frames
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
@@ -86,13 +95,22 @@ class Capturer:
             start = time.monotonic()
             try:
                 self.capture_once()
+                self.held = None
             except Exception as exc:
                 self.stats["errors"] += 1
                 self.last_error = str(exc)
                 # Before the first frame there is no stale observation to act on.
                 if self.on_capture_lost is not None and not self._stop.is_set() and self.ring.newest() is not None:
-                    self.on_capture_lost()
-                    break
+                    now = self.clock.now()
+                    since = self.held[1] if self.held else now
+                    blocked = self.blocked is not None and self.blocked()
+                    if blocked:
+                        self._blocked_at = now
+                    # It takes a moment to come back once the prompt is gone.
+                    if not (blocked or now - self._blocked_at < 2) or now - since > BLOCKED_S:
+                        self.on_capture_lost()
+                        break
+                    self.held = ("Windows is asking for permission", since)
             elapsed = time.monotonic() - start
             self._stop.wait(max(0.0, period - elapsed))
 

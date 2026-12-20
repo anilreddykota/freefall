@@ -99,6 +99,18 @@ class Overlay:
             self._process = None
         return self.problem
 
+    def listen(self, on_event) -> None:
+        """`on_event(message)` on a thread of its own, for each line it says."""
+
+        def read(stream) -> None:
+            for line in stream:
+                try:
+                    on_event(json.loads(line))
+                except ValueError:
+                    continue
+
+        threading.Thread(target=read, args=(self._process.stdout,), daemon=True).start()
+
     def send(self, **msg) -> None:
         p = self._process
         if p is None:

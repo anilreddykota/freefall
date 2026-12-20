@@ -12,10 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall import overlay
+from freefall import cat, overlay
 from freefall.commands import parse_line
 from freefall.config import Config
-from freefall.overlay_win import FLY_S, IDLE_HIDE_S, LABELS, SIZE, TIP, Companion, premultiplied_bgra, render
+from freefall.overlay_win import FLY_S, IDLE_HIDE_S, LABELS, REST_S, SIZE, TIP, Companion, premultiplied_bgra, render
 from freefall.server.session import Session
 from freefall.types import DisplayGeometry, Frame
 
@@ -130,3 +130,71 @@ def test_pixels_are_premultiplied_bgra():
 
     assert premultiplied_bgra(Image.new("RGBA", (1, 1), (200, 100, 50, 0))) == bytes(4)
     assert premultiplied_bgra(Image.new("RGBA", (1, 1), (200, 100, 50, 255))) == bytes([50, 100, 200, 255])
+
+
+AREA = (0, 0, 1000, 800)
+
+
+@pytest.mark.parametrize(
+    "point, edge, spot",
+    [
+        ((1000, 400), "right", (1000, 400)),
+        ((30, 300), "left", (0, 300)),
+        ((500, 20), "top", (500, 0)),
+        ((500, 790), "bottom", (500, 800)),
+        ((990, 5), "top", (938, 0)),  # kept out of the corner
+        ((5000, 400), "right", (1000, 400)),  # on a screen that is gone
+    ],
+)
+def test_the_cat_sits_at_the_nearest_edge(point, edge, spot):
+    assert cat.snap(point, AREA) == (edge, spot)
+
+
+def test_it_rests_at_the_edge_until_it_is_called():
+    c = Companion(1.0, 0.0, (100, 100))
+    c.command({"rest": None}, 0.0)
+    c.settle(AREA)
+    for _ in range(60):
+        at = c.step(0.0, (100, 100))
+    assert at == (1000, 400) and c.sits and c.frame(0.0)[0] == "right"
+    assert c.visible(IDLE_HIDE_S * 9)
+    assert c.step(0.0, (700, 700)) == at  # the pointer does not move it
+    c.command({"state": "listening"}, 1.0)
+    for _ in range(60):
+        at = c.step(1.0, (100, 100))
+    assert at == (114, 116) and not c.sits
+    c.command({"state": "done"}, 2.0)
+    c.step(2.0 + REST_S / 2, (100, 100))
+    assert not c.resting(2.0 + REST_S / 2) and c.resting(2.1 + REST_S)
+
+
+def test_without_a_place_it_stays_by_the_pointer():
+    c = Companion(1.0, 0.0, (0, 0))
+    c.settle(AREA)
+    assert not c.resting(99.0)
+
+
+@pytest.mark.parametrize("edge", cat.EDGES)
+@pytest.mark.parametrize("awake", ["", "awake"])
+def test_the_cat_touches_its_edge_only(edge, awake):
+    alpha = render(edge, awake, 0, 1.0).getchannel("A")
+    assert alpha.size == SIZE
+    x1, y1, x2, y2 = alpha.point(lambda v: 255 if v > 200 else 0).getbbox()
+    touched = {"left": x1 == 0, "top": y1 == 0, "right": x2 == SIZE[0], "bottom": y2 == SIZE[1]}
+    assert [e for e, on in touched.items() if on] == [edge]
+    width, height = SIZE
+    x, y = cat.origin(edge, (500, 400), width, height)
+    side = {"left": x, "right": x + width, "top": y, "bottom": y + height}[edge]
+    assert side == (500 if edge in ("left", "right") else 400)
+
+
+def test_without_the_cat_it_is_gone_while_nothing_goes_on():
+    c = Companion(1.0, 0.0, (0, 0))
+    c.command({"rest": False}, 0.0)
+    c.settle(AREA)
+    assert not c.visible(1.0)
+    c.command({"state": "listening"}, 2.0)
+    assert c.visible(2.0)
+    c.command({"rest": [5, 300]}, 3.0)
+    c.command({"state": "idle"}, 3.0)
+    assert c.visible(3.0)

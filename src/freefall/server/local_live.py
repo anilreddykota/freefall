@@ -5,6 +5,12 @@ MCP server's environment, `set_mode drive` opens a Windows dialog, and real
 input starts only when the person at the computer clicks Yes. The MCP client
 (a model) can ask for drive mode but cannot grant it.
 
+With FREEFALL_MCP_ASK=client as well, the questions go to the MCP client's own
+window instead (MCP elicitation), and only the answer picked there counts. Use
+it with a client you trust to show them to you: it passes your answer on. The
+model never sees the question, and nothing it writes is taken as a yes. With a
+client that cannot show questions, nothing that needs one runs.
+
 While it is on, `freefall_act` lines go through the same safety gate as the
 rest of Freefall. A batch that types, or presses a key that does more than move
 around, is shown whole in one dialog before it runs. There the user can also
@@ -20,12 +26,14 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from typing import Callable
+from typing import Awaitable, Callable
 
 from ..safety.gate import MODIFIER_KEYS, TEXT_VERBS
 from ..safety.killswitch import KillSwitch
 
 ENV = "FREEFALL_MCP_LIVE"
+ASK_ENV = "FREEFALL_MCP_ASK"
+CLIENT_TIMEOUT_S = 300
 DIALOG_TIMEOUT_S = 60
 IDLE_S = 0.7  # the user's hand is off the mouse and keyboard this long
 IDLE_WAIT_S = 10
@@ -68,6 +76,10 @@ def short(line: str) -> str:
 
 def enabled() -> bool:
     return sys.platform == "win32" and os.environ.get(ENV) == "1"
+
+
+def asks_client() -> bool:
+    return os.environ.get(ASK_ENV) == "client"
 
 
 def message_box(text: str) -> bool:
@@ -216,6 +228,9 @@ class LocalLive:
         self.focus = None  # windows_apps.Focus: the window the agent works in
         self.typing_ok = False  # the user chose not to be asked about typing
         self.batch_ok = False  # the user has seen every line of this batch
+        # client(text, labels) -> the label the user picked in the MCP client, or
+        # None. Set by mcp/ for each call; None: ask with Windows dialogs.
+        self.client: Callable[[str, list[str]], Awaitable[str | None]] | None = None
         self.settle_s, self.idle_s, self.idle_wait_s = settle_s, idle_s, idle_wait_s
         self.switch = KillSwitch()
         self.monitor = None
@@ -231,7 +246,7 @@ class LocalLive:
         """Ask the user, then start the input hooks. Raises ValueError, with
         nothing turned on, when they decline or the hooks cannot start."""
         self.stop()
-        if not await asyncio.to_thread(self.dialog, CONSENT):
+        if not await self._question(self.dialog, CONSENT):
             raise ValueError("the user did not allow real input; still in dry-run")
         backend = self.make_backend()
         loop = asyncio.get_running_loop()
@@ -275,6 +290,23 @@ class LocalLive:
             await asyncio.sleep(0.05)
         return False
 
+    async def _question(self, dialog, text: str):
+        """The user's answer, from the MCP client's window or a dialog here."""
+        if self.client is None:
+            return await asyncio.to_thread(dialog, text)
+        if dialog is self.choose:
+            answers = {"Run": RUN, "Run, and don't ask about typing again": RUN_ALWAYS, "Don't run": NO}
+        elif text == CONSENT:
+            answers = {"Allow": True, "Don't allow": False}
+        else:
+            answers = {"Run": True, "Don't run": False}
+        try:
+            async with asyncio.timeout(CLIENT_TIMEOUT_S):
+                picked = await self.client(text, list(answers))
+        except TimeoutError:
+            picked = None
+        return answers.get(picked, NO if dialog is self.choose else False)
+
     async def _ask(self, dialog, text: str):
         """Show a dialog. Its answer, or None when what was in front before
         cannot be put back: an approved line must not land in another app.
@@ -282,7 +314,7 @@ class LocalLive:
         self.asking = True
         try:
             before = self.get_foreground()
-            answer = await asyncio.to_thread(dialog, text)
+            answer = await self._question(dialog, text)
             if not answer or answer == NO:
                 return answer
             if not await self.wait_idle():

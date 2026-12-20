@@ -104,24 +104,33 @@ def install(say: Callable[[str], None] = print) -> None:
             say(f"{voice.name}: downloaded and verified")
 
 
+# How fast a reply is read: Piper's length of a sound, and the Windows voice's rate (-10 to 10).
+PACES = {"slow": (1.25, -2), "normal": (1.0, 0), "fast": (0.75, 3)}
+
+
 class PiperEngine:
+    pace = "normal"
+
     def __init__(self):
         self.voices = {}
 
     def synthesize(self, text: str):
         """(sample rate, int16 mono samples) per sentence."""
-        from piper_tts import PiperVoice
+        from piper_tts import PiperVoice, SynthesisConfig
 
         lang = language_of(text)
         if lang not in self.voices:
             self.voices[lang] = PiperVoice.load(voice_path(lang))
-        for chunk in self.voices[lang].synthesize(text):
+        config = SynthesisConfig(length_scale=PACES[self.pace][0])
+        for chunk in self.voices[lang].synthesize(text, config):
             yield chunk.sample_rate, chunk.audio_int16_array
 
 
 class WindowsEngine:
     """The voice Windows comes with: for the packaged app, which leaves out
     Piper (GPL) and its downloads."""
+
+    pace = "normal"
 
     def synthesize(self, text: str):
         import numpy as np
@@ -132,6 +141,7 @@ class WindowsEngine:
         voice, stream = dynamic.Dispatch("SAPI.SpVoice"), dynamic.Dispatch("SAPI.SpMemoryStream")
         stream.Format.Type = 22  # 22 kHz, 16 bit, mono
         voice.AudioOutputStream = stream
+        voice.Rate = PACES[self.pace][1]
         voice.Speak(text, 16)  # plain text, not XML
         yield 22050, np.frombuffer(bytes(stream.GetData()), np.int16)
 

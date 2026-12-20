@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+# Claude 5 models think before they answer unless told otherwise, and that counts
+# as output: on Claude Haiku 5.5 a turn's thinking used up all 600 tokens and no
+# command was left, which ended the run. So it thinks little (effort low: faster
+# too), with room of its own. Not "disabled": then the reasoning is written out
+# as text, and some of these models refuse it.
+_THINKS = re.compile(r"claude-[a-z]+-5(?:-|$)")
+THINKING_ROOM = 4000
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -26,6 +34,9 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
+    if _THINKS.match(model):
+        payload["max_tokens"] = max_tokens + THINKING_ROOM
+        payload["output_config"] = {"effort": "low"}
     if system:
         payload["system"] = system
     return payload

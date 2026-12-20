@@ -18,7 +18,14 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-HELPERS = {"freefall.bar_win", "freefall.ink_win", "freefall.overlay_win", "freefall.setup_win", "freefall.ui_win"}
+HELPERS = {
+    "freefall.bar_win",
+    "freefall.chats_win",
+    "freefall.ink_win",
+    "freefall.overlay_win",
+    "freefall.setup_win",
+    "freefall.ui_win",
+}
 DEFAULT_PROVIDER = "anthropic:claude-haiku-5-5"
 
 
@@ -48,6 +55,14 @@ def already_running(data_dir: Path) -> bool:
         return False
     if tray := win32gui.FindWindow(TRAY_CLASS, None):
         win32gui.PostMessage(tray, win32gui.RegisterWindowMessage(SHOW_MESSAGE), 0, 0)
+    else:  # it is still asking something: that window may be behind others
+        for title in ("Freefall setup", "Freefall"):
+            if window := win32gui.FindWindow("TkTopLevel", title):
+                try:
+                    win32gui.SetForegroundWindow(window)
+                except win32gui.error:
+                    pass  # Windows did not let it come to the front
+                break
     return True
 
 
@@ -66,13 +81,15 @@ def prepare() -> None:
 
 
 def talk_args(data_dir: Path, extra: Sequence[str] = ()) -> list[str]:
-    from .setup_win import provider_now
+    from .setup_win import key_now, provider_now
 
     dry = "--dry-run" in extra
     args = ["talk", *([] if dry else ["--live"]), "--dialogs", "--runs-dir", str(data_dir / "runs")]
     args += ["--provider", provider_now(data_dir)]
     if not os.environ.get("FREEFALL_DECIDER"):
         args += ["--decider", "local"]
+    if "--key" not in extra:
+        args += ["--key", key_now(data_dir)]
     return [*args, *(a for a in extra if a != "--dry-run")]  # any other option of `freefall talk`
 
 

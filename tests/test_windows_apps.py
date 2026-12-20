@@ -23,6 +23,7 @@ class Win:
         self.installed = {"Notepad": "np!App", "FileZilla": "fz"}
         self.in_front, self.started, self.allow = 2, [], True
         self.under = 1
+        self.admins, self.prompts = set(), []
 
     def front(self):
         return self.in_front
@@ -47,6 +48,12 @@ class Win:
 
     def all(self):
         return [h for h, w in self.windows.items() if w[2] not in windows_apps.SHELL_CLASSES]
+
+    def admin(self, h):
+        return h in self.admins
+
+    def prompt(self):
+        return bool(self.prompts) and self.prompts.pop()
 
     def bring(self, h):
         if self.allow:
@@ -190,3 +197,50 @@ def test_after_a_miss_the_run_goes_on_and_skips_what_was_meant_for_that_app(monk
     typed = [e.text for e in backend.posted if e.kind == "unicode"]
     assert "secret" not in typed and "hello" in typed
     assert "open_not_found" in provider.calls[1]["messages"][1].content
+
+
+XAMPP = ["Uninstall XAMPP", "XAMPP Control Panel", "XAMPP htdocs folder", "Zoom Workplace", "Notepad", "Calendar"]
+
+
+@pytest.mark.parametrize("heard", ["Zam", "Samp", "Zamp", "Xamp"])
+def test_a_misheard_name_brings_up_the_apps_that_sound_like_it(heard):
+    win = Win()
+    win.installed = dict.fromkeys(XAMPP, "id")
+    found = windows_apps.sounds_like(heard, XAMPP)
+    assert found[0] == "XAMPP Control Panel" and "Uninstall XAMPP" not in found
+    if heard == "Zam":
+        with pytest.raises(OSError, match="closest names are XAMPP Control Panel"):
+            Focus(win).open(heard)
+        assert not win.started  # it only says so: the model, or the user, picks
+
+
+def test_names_that_sound_like_nothing():
+    assert windows_apps.sounds_like("Photoshop", XAMPP) == [] and windows_apps.sounds_like("a", XAMPP) == []
+
+
+def test_an_app_that_runs_as_administrator_is_said_to_be_out_of_reach():
+    win = Win()
+    win.admins = {1}
+    with pytest.raises(OSError, match="runs as administrator"):
+        Focus(win).open("Chrome")
+    assert win.in_front == 1
+
+
+def test_the_start_of_an_app_waits_for_the_answer_to_windows_prompt(monkeypatch):
+    monkeypatch.setattr(windows_apps, "START_S", 0.3)
+    win = Win()
+    win.prompts = [True] * 4  # longer than START_S
+
+    def start(target):
+        win.started.append(target)
+
+    win.start = start
+    all_ = win.all
+
+    def windows():
+        if win.started and not win.prompts:
+            win.windows[7] = ("filezilla", "FileZilla", "F")
+        return all_()
+
+    win.all = windows
+    assert Focus(win).open("FileZilla") == "app" and win.in_front == 7

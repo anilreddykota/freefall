@@ -88,3 +88,26 @@ def test_a_key_that_fails_is_not_left_behind_or_shown(monkeypatch):
     monkeypatch.setenv("CLAUDE_API_KEY", "old")
     assert setup_win.check_key("anthropic", "typed-key") == "FAIL 401 for ***"
     assert "ANTHROPIC_API_KEY" not in setup_win.os.environ and setup_win.os.environ["CLAUDE_API_KEY"] == "old"
+
+
+def test_the_key_from_settings(tmp_path):
+    assert option(app_win.talk_args(tmp_path), "--key") == "ctrl+space"
+    settings.save(tmp_path, key="f9")
+    assert option(app_win.talk_args(tmp_path), "--key") == "f9"
+    assert app_win.talk_args(tmp_path, ["--key", "f8"]).count("--key") == 1
+    settings.save(tmp_path, key="q")
+    assert option(app_win.talk_args(tmp_path), "--key") == "ctrl+space"
+
+
+def test_every_key_on_offer_works():
+    from freefall.setup_win import HOLD_KEYS
+    from freefall.talk import parse_key
+
+    assert all(parse_key(key) for key in HOLD_KEYS)
+
+
+def test_preferences_fall_back_to_their_default(tmp_path):
+    assert {n: settings.pref(tmp_path, n) for n in settings.PREFS} == {n: v[0] for n, v in settings.PREFS.items()}
+    settings.save(tmp_path, theme="dark", keep="always", pace=7, voice="loud")
+    assert settings.pref(tmp_path, "theme") == "dark" and settings.pref(tmp_path, "keep") == "always"
+    assert settings.pref(tmp_path, "pace") == "normal" and settings.pref(tmp_path, "voice") == "on"

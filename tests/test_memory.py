@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from freefall.chats import FOLDER
 from freefall.memory import MAX_FACTS, MAX_RECENT, RECENT_S, Memory
 
 
@@ -17,7 +18,7 @@ def test_it_survives_a_restart(tmp_path):
     assert again.recent() == [("send hi to Maya", "done: sent", True)]
     text = "\n".join(again.hints())
     assert "Mia Work" in text and "send hi to Maya" in text and "done: sent" in text
-    assert [p.name for p in path.parent.iterdir()] == [path.name]  # no temporary file left
+    assert sorted(p.name for p in path.parent.iterdir()) == [FOLDER, path.name]  # no temporary file left
 
 
 def test_forgetting(tmp_path):

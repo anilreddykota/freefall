@@ -944,6 +944,8 @@ async def _run_async(args, cfg: Config, talk=None):
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
+        if talk:
+            talk.why = f"Freefall cannot see the screen: {exc}"
         tele.close()
         return 2
     killswitch = KillSwitch()
@@ -953,7 +955,18 @@ async def _run_async(args, cfg: Config, talk=None):
         from .act.windows_apps import make_focus
 
         executor.focus = make_focus()
+        if talk and executor.focus is not None:
+            win = executor.focus.win
+            talk.front_is_admin = lambda: win.admin(win.front())
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
+
+    def blocked() -> bool:
+        from ._win32 import secure_desktop
+
+        up = secure_desktop()
+        if up and talk and capturer.held is None:
+            call_soon(talk.on_held)
+        return up
 
     def capture_lost() -> None:
         # Block new input immediately. Release held input on the planner
@@ -972,6 +985,7 @@ async def _run_async(args, cfg: Config, talk=None):
         jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
+        blocked=blocked if sys.platform == "win32" else None,
     )
     unit = "px" if sys.platform == "win32" else "pt"
     out(
@@ -1050,6 +1064,8 @@ async def _run_async(args, cfg: Config, talk=None):
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
                 out("refusing --live without the input monitor")
+                if talk:
+                    talk.why = f"It did not start, as Esc twice would not stop it: {monitor.error}"
                 monitor.stop()
                 tasks.close()
                 tele.close()
@@ -1072,6 +1088,9 @@ async def _run_async(args, cfg: Config, talk=None):
             speaker = speak.Speaker(lambda: killswitch.stopped, out, engine=talk and talk.engine)
             brain.on_say = speaker.say
             if talk:
+                from .talk import read_out
+
+                brain.on_say = lambda text: speaker.say(read_out(text))
                 talk.speaker = speaker
     from . import overlay as companion
 
@@ -1085,6 +1104,12 @@ async def _run_async(args, cfg: Config, talk=None):
         brain.on_turn = lambda: overlay.state("thinking")
     if talk:
         brain.on_turn = lambda: talk.on_turn(brain)
+        brain.retry_empty = True
+        from .capture.capturer import BLOCKED_S
+
+        brain.frames_held = lambda: capturer.held
+        brain.cfg.frames_held_max_s = BLOCKED_S
+        brain.on_pause = lambda: talk.show("working", "Waiting while you use the PC")
     task_text = args.text
     voice_task = None
     try:
@@ -1143,7 +1168,13 @@ async def _run_async(args, cfg: Config, talk=None):
             if not speaker.count and result.summary:
                 speaker.say(result.summary)
             # The input monitor still runs: Esc twice cuts the reply off.
-            await asyncio.to_thread(speaker.finish)
+            if talk and talk.overlay:
+                talk.overlay.speaking(True)
+            try:
+                await asyncio.to_thread(speaker.finish)
+            finally:
+                if talk and talk.overlay:
+                    talk.overlay.speaking(False)
     finally:
         if talk:
             talk.brain = None

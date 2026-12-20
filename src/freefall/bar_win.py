@@ -11,6 +11,7 @@ stdout, after "ready" (rect is null while hidden):
     {"pid": 1, "rect": [x, y, x2, y2]}   {"through": true}   {"mode": "mini"}
     {"submit": "open notepad"}   {"stop": true}   {"settings": true}   {"quit": true}
     {"id": 1, "answer": 101}   {"hands": true} (toggle it)   {"clear": true} (the drawings)
+    {"history": true} (the conversations window)   {"new": true} (conversation)
 
 An icon near the clock brings a hidden bar back.
 """
@@ -55,6 +56,7 @@ def tray(post) -> None:
     NOTIFY = win32con.WM_USER + 20
     items = [("Show bar", {"mode": "full"}), ("Mini bar", {"mode": "mini"}), ("Hide bar", {"mode": "hidden"})]
     items += [("Hands-free on or off", {"ask": "hands"}), ("Clear drawings", {"ask": "clear"})]
+    items += [("Conversations", {"ask": "history"}), ("New conversation", {"ask": "new"})]
     items += [("Settings", {"ask": "settings"}), ("Stop", {"ask": "stop"}), ("Close Freefall", {"ask": "quit"})]
 
     def menu(hwnd) -> None:
@@ -101,6 +103,28 @@ def tray(post) -> None:
     add(hwnd)
     post({"tray": hwnd})
     win32gui.PumpMessages()
+
+
+def fit(x: int, bottom: int, width: int, height: int, area) -> tuple[int, int]:
+    """(left, top) that keeps the whole bar inside `area` (left, top, right, bottom)."""
+    left, top, right, low = area
+    return max(left, min(x, right - width)), max(top, min(bottom, low) - height)
+
+
+class Past:
+    """Earlier requests, for Up and Down in the text field."""
+
+    def __init__(self):
+        self.items: list[str] = []
+        self.at = 0
+
+    def add(self, text: str) -> None:
+        self.items = [t for t in self.items if t != text][-49:] + [text]
+        self.at = len(self.items)
+
+    def move(self, by: int) -> str:
+        self.at = max(0, min(len(self.items), self.at + by))
+        return self.items[self.at] if self.at < len(self.items) else ""
 
 
 class Steps:
@@ -172,6 +196,7 @@ def run() -> int:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.GetForegroundWindow.restype = w.HWND
     user32.SetForegroundWindow.argtypes = [w.HWND]
+    user32.AllowSetForegroundWindow.argtypes = [ctypes.c_int]
     user32.IsWindow.argtypes = [w.HWND]
     user32.GetWindowLongW.argtypes = [w.HWND, ctypes.c_int]
     user32.SetWindowLongW.argtypes = [w.HWND, ctypes.c_int, w.LONG]
@@ -184,6 +209,8 @@ def run() -> int:
         return round(n * scale)
 
     def say(**msg) -> None:
+        if "settings" in msg or "history" in msg:
+            user32.AllowSetForegroundWindow(-1)  # the window this opens may come to the front
         print(json.dumps(msg), flush=True)
 
     ctk.set_appearance_mode("dark")  # the bar is dark on any desktop, as on the Mac
@@ -195,8 +222,9 @@ def run() -> int:
     root.configure(bg=BG)
 
     view = {"mode": "full", "shown": "full", "note": "", "hint": "", "at": {}, "drawn": None, "key": "", "hands": False}
-    steps = Steps()
-    last = {"window": None, "text": ""}  # where the user was working; the last request
+    steps, heads_up = Steps(), {"text": ""}
+    last = {"window": None}  # where the user was working
+    past = Past()
     glyphs, mono = ui.glyph_font(13), ctk.CTkFont("Consolas", 12)
     movable: list = []
 
@@ -208,7 +236,7 @@ def run() -> int:
     def submit(_=None) -> None:
         text = " ".join(entry.get().split())[:MAX_TEXT]
         if text:
-            last["text"] = text
+            past.add(text)
             entry.delete(0, "end")
             give_back()
             say(submit=text)
@@ -217,9 +245,9 @@ def run() -> int:
         give_back()
         say(stop=True)
 
-    def recall(_=None) -> str:
+    def recall(by: int) -> str:
         entry.delete(0, "end")
-        entry.insert(0, last["text"])
+        entry.insert(0, past.move(by))
         return "break"
 
     def plain(parent):
@@ -251,6 +279,10 @@ def run() -> int:
         text = view["hint"] or view["note"]
         # The card says how the request ended: no need to say it twice.
         ended = NAMES.get(steps.state) if steps.title and steps.state != "working" else None
+        if heads_up["text"]:
+            ended = "Needs a look"
+        if view.get("speaking"):
+            ended = "Speaking"
         status.configure(text=note_of(view["hint"] or ended or text))
         mini_note.configure(text=note_of(text, MINI_NOTE))
 
@@ -274,6 +306,7 @@ def run() -> int:
     icon(top, "hide", "Hide. Back from the icon near the clock", lambda: set_mode("hidden"))
     icon(top, "mini", "Mini bar", lambda: set_mode("mini"))
     icon(top, "gear", "Settings", lambda: say(settings=True))
+    icon(top, "history", "Conversations", lambda: say(history=True))
     status = words(top, colour=DIM, anchor="w")
     status.pack(side="left", fill="x", expand=True, padx=(5, 8))
 
@@ -301,7 +334,8 @@ def run() -> int:
     entry.configure(fg_color=FIELD, border_width=0, text_color=FG, placeholder_text_color="#8b8f9a")
     entry.pack(side="left", fill="x", expand=True, padx=(2, 6), pady=5)
     entry.bind("<Return>", submit)
-    entry.bind("<Up>", recall)
+    entry.bind("<Up>", lambda _: recall(-1))
+    entry.bind("<Down>", lambda _: recall(1))
     entry.bind("<FocusIn>", lambda _: field.configure(border_color=ORANGE), add="+")
     entry.bind("<FocusOut>", lambda _: field.configure(border_color=LINE), add="+")
 
@@ -325,7 +359,7 @@ def run() -> int:
         what = words(line, anchor="w")
         what.pack(side="left", fill="x", expand=True, padx=(8, 0))
         lines.append((line, sign, what, took))
-    outcome = words(card, colour=DIM, anchor="w", justify="left", wraplength=440)
+    outcome = words(card, colour=DIM, anchor="w", justify="left", wraplength=480)
 
     # Mini: one line.
     mark(mini, padx=(12, 0), pady=8)
@@ -344,15 +378,22 @@ def run() -> int:
         over = steps.state in ("done", "error", "paused")
         ending = note_of(view["note"], 220) if over and view["note"] != NAMES.get(steps.state) else ""
         rows = steps.lines()
-        look = (steps.title, steps.state, rows, ending, steps.clock(now) if steps.title else "")
+        # Without a request a long note is trouble: the card has room for all of it.
+        trouble = view["note"] if not steps.title and len(view["note"]) > MAX_NOTE else ""
+        if trouble != heads_up["text"]:
+            heads_up["text"] = trouble
+            write()
+        ending = ending or note_of(heads_up["text"], 300)
+        busy = not over or view.get("speaking")
+        look = (steps.title, steps.state, rows, ending, busy, steps.clock(now) if steps.title else "")
         if look == view["drawn"]:
             return
         view["drawn"] = look
-        if not steps.title:
+        if not steps.title and not ending:
             card.pack_forget()
         else:
-            title.configure(text=note_of(steps.title, 42))
-            clock.configure(text=look[4])
+            title.configure(text=note_of(steps.title, 42) or "Heads up")
+            clock.configure(text=look[5])
             for line, *_ in lines:
                 line.pack_forget()
             outcome.pack_forget()
@@ -364,7 +405,7 @@ def run() -> int:
             if ending:
                 outcome.configure(text=ending)
                 outcome.pack(fill="x", padx=14, pady=(4, 2))
-            if over:
+            if not busy or not steps.title:
                 card_stop.pack_forget()
             else:
                 card_stop.pack(side="right", before=clock)
@@ -375,8 +416,24 @@ def run() -> int:
                 lay_out("full")
                 tell_rect()
 
-    area = w.RECT()
-    user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # the desktop without the taskbar
+    class MONITOR(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("all", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+    user32.MonitorFromPoint.restype = w.HANDLE
+    user32.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
+    user32.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(MONITOR)]
+
+    def work_area(x: int, y: int) -> tuple[int, int, int, int]:
+        """The screen nearest to a point, without its taskbar, as it is now."""
+        info = MONITOR(ctypes.sizeof(MONITOR))
+        user32.GetMonitorInfoW(user32.MonitorFromPoint(w.POINT(x, y), 2), ctypes.byref(info))
+        return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+    def place(mode: str, width: int, height: int) -> tuple[int, int]:
+        if at := view["at"].get(mode):
+            return fit(*at, width, height, work_area(at[0] + width // 2, at[1]))
+        area = work_area(0, 0)
+        return fit((area[0] + area[2] - width) // 2, area[3] - px(12), width, height, area)
 
     def lay_out(mode: str) -> None:
         """Full or mini, where that one was last (first: bottom middle). It
@@ -385,9 +442,9 @@ def run() -> int:
         other.pack_forget()
         shown.pack(fill="both", expand=True)
         root.update_idletasks()
-        width, height = px(340 if mode == "mini" else 500), shown.winfo_reqheight()
-        x, bottom = view["at"].get(mode) or ((area.left + area.right - width) // 2, area.bottom - px(12))
-        root.geometry(f"{width}x{height}+{x}+{max(area.top, bottom - height)}")
+        width, height = px(340 if mode == "mini" else 540), shown.winfo_reqheight()
+        x, y = place(mode, width, height)
+        root.geometry(f"{width}x{height}+{x}+{y}")
         root.update_idletasks()
 
     lay_out("full")
@@ -431,9 +488,18 @@ def run() -> int:
         user32.GetWindowRect(hwnd, ctypes.byref(r))
         say(pid=me, rect=[r.left, r.top, r.right, r.bottom])
 
+    def stay() -> None:
+        """Back inside the screen: after a drag, or when a screen went away."""
+        view["held"] = False
+        x, y = place(view["mode"], root.winfo_width(), root.winfo_height())
+        if (x, y) != (root.winfo_x(), root.winfo_y()):
+            root.geometry(f"+{x}+{y}")
+            root.update_idletasks()
+
     grab = [0, 0]
 
     def press(e) -> None:
+        view["held"] = True
         grab[:] = [e.x_root - root.winfo_x(), e.y_root - root.winfo_y()]
 
     def drag(e) -> None:
@@ -444,7 +510,7 @@ def run() -> int:
     for part in movable:
         part.bind("<Button-1>", press)
         part.bind("<B1-Motion>", drag)
-        part.bind("<ButtonRelease-1>", lambda _: tell_rect())
+        part.bind("<ButtonRelease-1>", lambda _: (stay(), tell_rect()))
 
     def question(q: dict) -> None:
         def answer(value) -> None:
@@ -524,16 +590,19 @@ def run() -> int:
             if "hands" in msg:
                 view["hands"] = bool(msg["hands"])
                 mics()
+            if "speaking" in msg:
+                view["speaking"] = bool(msg["speaking"])
+                write()
             if "heard" in msg:
-                last["text"] = str(msg["heard"])[:MAX_TEXT]
-                steps.heard(last["text"], now)
+                past.add(str(msg["heard"])[:MAX_TEXT])
+                steps.heard(past.items[-1], now)
             if "reply" in msg and "ask" in view:
                 view["ask"](msg["reply"])
             if "question" in msg:
                 question(msg["question"])
             if "said" in msg:
-                last["text"] = str(msg["said"])[:MAX_TEXT]
-                steps.start(last["text"], now)
+                past.add(str(msg["said"])[:MAX_TEXT])
+                steps.start(past.items[-1], now)
             if msg.get("state") in COLOURS:
                 show(msg["state"], msg.get("label", ""), now)
             if "note" in msg:
@@ -542,6 +611,12 @@ def run() -> int:
             if "through" in msg:
                 through(bool(msg["through"]))
         draw(now)
+        if now - view.get("checked", 0) > 1 and view["mode"] != "hidden" and not view.get("held"):
+            view["checked"] = now
+            before = root.winfo_x(), root.winfo_y()
+            stay()
+            if before != (root.winfo_x(), root.winfo_y()):
+                tell_rect()
         root.after(15, tick)
 
     root.deiconify()

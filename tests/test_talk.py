@@ -474,7 +474,7 @@ def test_the_bar_asks_and_windows_does_when_it_cannot():
         seen.append((text, buttons, default))
         return answers.pop(0)
 
-    talk.use_bar(asker, SimpleNamespace(ask=ask))
+    talk.use_bar(asker, SimpleNamespace(bar=SimpleNamespace(ask=ask)))
     assert asker.choose("a", always="Always\nuntil") == ll.RUN_ALWAYS and asker.choose("a") == "plain"
     assert seen[0][1][1] == ["Always", "until", ll.RUN_ALWAYS] and seen[0][2] == ll.NO
     text = "Freefall wants to run:\n\nclick 1 2\n\nWhy it asks: money\n\nRun it?"
@@ -485,6 +485,7 @@ def test_the_bar_asks_and_windows_does_when_it_cannot():
 
 class FakeBrain:
     def __init__(self):
+        self.said = []
         self.transcript, self.transcript_seen, self.talking, self.log = [], 0, 0, []
 
     def interrupt(self, why):
@@ -691,3 +692,161 @@ def test_talk_in_the_room_leaves_no_trace():
         assert t._active_at == t.now - 20 and not list(t.memory.recent())
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("saved, first", [("full", "full"), ("mini", "mini"), ("hidden", "full"), (None, "full")])
+def test_the_bar_never_starts_hidden(tmp_path, saved, first):
+    if saved:
+        talk.settings.save(tmp_path, bar=saved)
+    assert talk.first_mode(tmp_path) == first
+
+
+@pytest.mark.parametrize(
+    "text, command",
+    [
+        ("Open freefall settings.", "settings"),
+        ("Freefall, open your settings", "settings"),
+        ("show me the settings of Freefall", "settings"),
+        ("open settings", None),  # Windows has its own
+        ("Open menu bar.", "full"),
+        ("show the bar", "full"),
+        ("hide the freefall bar", "hide"),
+        ("mini bar please", "mini"),
+        ("Clear the drawings.", "clear"),
+        ("close Freefall", "quit"),
+        ("hands-free", "hands"),
+        ("open the bar chart", None),
+        ("close Chrome", None),
+        ("draw a bar", None),
+    ],
+)
+def test_words_for_freefall_itself(text, command):
+    assert talk.app_command(text) == command
+
+
+def test_its_own_commands_never_reach_the_model():
+    async def main():
+        t, ran = hands_free()
+        did = []
+        t.on_command = did.append
+        t.submit("open freefall settings")
+        await t._task
+        t.brain = FakeBrain()
+        t.route("close freefall", sure=True)
+        assert did == ["settings", "quit"] and not ran and not t.brain.transcript
+
+    asyncio.run(main())
+
+
+class Notes(SimpleNamespace):
+    """An overlay that keeps what it was told."""
+
+    def __init__(self):
+        super().__init__(notes=[], states=[])
+        self.note = self.notes.append
+        self.state = lambda state, label="": self.states.append(state)
+        self.said = self.heard = self.speaking = self.hands = self.rest = lambda *a: None
+
+
+def test_what_goes_wrong_is_said_on_the_bar():
+    async def main():
+        PortAudioError = type("PortAudioError", (Exception,), {})
+
+        async def broken():
+            raise PortAudioError("-9996")
+            yield
+
+        async def run(task, t):
+            if task == "no screen":
+                t.why = "Freefall cannot see the screen: x"
+                return 2
+            raise RuntimeError("no network")
+
+        t, _ = make([], run, chunk=bytes(3200))
+        t.overlay = Notes()
+        await speak(t)
+        await t._task
+        assert "No sound came from the microphone" in t.overlay.notes[-1]
+        t.mic = broken
+        t.down()
+        t.up()
+        await t._task
+        assert "cannot use the microphone" in t.overlay.notes[-1]
+        for text, note in (("no screen", "Freefall cannot see the screen: x"), ("other", "no network")):
+            t.submit(text)
+            await t._task
+            assert t.overlay.notes[-1] == note and t.overlay.states[-1] == "error"
+
+    asyncio.run(main())
+
+
+def test_the_end_of_a_very_long_request_says_how_to_go_on():
+    async def main():
+        async def run(task, t):
+            return SimpleNamespace(status="timeout", summary="", error=None)
+
+        t, _ = make([], run)
+        t.overlay = Notes()
+        t.submit("play the game")
+        await t._task
+        assert "continue" in t.overlay.notes[-1]
+
+    asyncio.run(main())
+
+
+def test_thank_you_is_not_a_task():
+    async def main():
+        ran = []
+
+        async def run(task, t):
+            ran.append(task)
+            return SimpleNamespace(status="done", summary="ok")
+
+        t, _ = make(["Thank you.", "Okay.", "okay open notepad"], run)
+        for _ in range(3):
+            await speak(t)
+            await t._task
+        assert ran == ["okay open notepad"]
+
+    asyncio.run(main())
+
+
+def test_okay_is_still_an_answer_to_a_question():
+    async def main():
+        ran = []
+
+        async def run(task, t):
+            ran.append(task)
+            return SimpleNamespace(status="asked", summary="Shall I open it?")
+
+        t, _ = make(["open the file", "Okay."], run)
+        for _ in range(2):
+            await speak(t)
+            await t._task
+        assert len(ran) == 2 and "The user answered: Okay." in ran[1]
+
+    asyncio.run(main())
+
+
+def test_continue_goes_on_with_the_last_request():
+    async def main():
+        ran = []
+
+        async def run(task, t):
+            ran.append(task)
+            return SimpleNamespace(status="error", summary="")
+
+        t, _ = make(["Play that game.", "Continue.", "okay, keep going please"], run)
+        for _ in range(3):
+            await speak(t)
+            await t._task
+        assert all(r.startswith("Play that game.\n") for r in ran[1:]) and ran[2].count("The user said") == 1
+
+    asyncio.run(main())
+
+
+def test_a_long_answer_is_read_out_only_in_part():
+    short = "I can open **apps**."
+    assert talk.read_out(short) == "I can open apps."
+    said = talk.read_out("I run this PC for you.\n## What I can do\n" + "- Open apps and web pages\n" * 30)
+    assert len(said) < 300 and "#" not in said and said.endswith("The rest is on your screen.")

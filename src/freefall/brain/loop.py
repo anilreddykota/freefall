@@ -171,6 +171,9 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+NO_TEXT = "the planner returned no text"
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -515,6 +518,8 @@ class Brain:
         # The on-screen companion (overlay.py): before a line is checked and run,
         # and when the planner starts to think.
         self.on_act: Callable[[Command, Frame], Awaitable[None]] | None = None
+        self.retry_empty = False  # an empty reply is asked for once more: a session may go on for long
+        self.on_pause: Callable[[], None] | None = None  # it waits for the user's hand to leave the mouse and keys
         self.talking = 0  # the user is speaking to this run now: it waits for the words
         self.transcript_seen = 0  # how much of `transcript` the model was given
         self._steered = False
@@ -1982,7 +1987,7 @@ class Brain:
                 elif not guard.text.strip() and not self._stopping():
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
-                    raise ProviderError("the planner returned no text")
+                    raise ProviderError(NO_TEXT)
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
@@ -2429,6 +2434,8 @@ class Brain:
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
                 self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                if self.on_pause is not None and not self.talking and not self._steered:
+                    self.on_pause()
                 while not self.killswitch.stopped and (
                     self.talking or (self.user_idle and self.user_idle() < (0.3 if self._steered else 1.5))
                 ):
@@ -2504,6 +2511,8 @@ class Brain:
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
+                if self._model_failed and self.retry_empty and str(exc) == NO_TEXT:
+                    wait = 0.2
                 if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:

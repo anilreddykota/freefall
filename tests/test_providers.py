@@ -481,3 +481,19 @@ def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypa
     with pytest.raises(ProviderError, match="invalid content block delta"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5", "claude-fable-5-2"])
+def test_claude_thinking_has_room_of_its_own(model):
+    from freefall.providers.anthropic import THINKING_ROOM, build_payload
+
+    payload = build_payload(model, [], [], 600)
+    assert payload["max_tokens"] == 600 + THINKING_ROOM and payload["output_config"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-8", "test-model"])
+def test_older_claude_models_get_no_effort(model):
+    from freefall.providers.anthropic import build_payload
+
+    payload = build_payload(model, [], [], 600)
+    assert payload["max_tokens"] == 600 and "output_config" not in payload

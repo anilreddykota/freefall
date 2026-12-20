@@ -21,16 +21,20 @@ TEXT = ("#15171c", "#f3f4f7")
 DIM = ("#50555f", "#a5a9b4")
 BRAND, BRAND_HOVER = "#d9501f", "#c0420f"
 GOOD, BAD = ("#137a50", "#5ac882"), ("#b3261e", "#ff8a80")
+BUBBLE = ("#fde8df", "#4a2a1f")  # what the user said
 QUIET, QUIET_HOVER = ("#eceef2", "#2c2e36"), ("#e0e3e9", "#373a44")
 SKY = [(0.0, (150, 176, 232)), (0.35, (200, 208, 230)), (0.62, (236, 201, 168)), (1.0, (233, 164, 128))]
 GLYPHS = {"mic": "\ue720", "gear": "\ue713", "close": "\ue8bb", "hide": "\ue921", "send": "\ue74a"}
-GLYPHS |= {"mini": "\ue73f", "full": "\ue740", "check": "\ue73e"}
+GLYPHS |= {"mini": "\ue73f", "full": "\ue740", "check": "\ue73e", "history": "\ue81c"}
+
+
+SIZE = 1.0  # of all text, as a window sets it from the settings
 
 
 def font(size: int, weight: str = "normal"):
     import customtkinter as ctk
 
-    return ctk.CTkFont("Segoe UI Semibold" if weight == "bold" else "Segoe UI", size)
+    return ctk.CTkFont("Segoe UI Semibold" if weight == "bold" else "Segoe UI", round(size * SIZE))
 
 
 def glyph_font(size: int):
@@ -122,11 +126,30 @@ def banner(width: int, height: int, names: list[str], chosen: str, scale: float)
     return img.resize((width, height), Image.LANCZOS), boxes
 
 
-def theme() -> None:
-    """Follow Windows' light or dark apps."""
+def theme(data_dir=None) -> None:
+    """Light or dark as set, else as Windows' apps are."""
     import customtkinter as ctk
 
-    ctk.set_appearance_mode("system")
+    from . import settings
+
+    ctk.set_appearance_mode(settings.pref(data_dir or settings.data_folder(), "theme"))
+
+
+def slim(frame) -> None:
+    """A thin scrollbar on a CTkScrollableFrame, there only when it scrolls.
+    (customtkinter has no option for either; its version is pinned.)"""
+    bar, canvas = frame._scrollbar, frame._parent_canvas
+    bar.configure(width=10, fg_color="transparent", button_color=LINE, button_hover_color=DIM)
+    frame._parent_frame.grid_columnconfigure(1, minsize=round(10 * frame.winfo_fpixels("1i") / 96))
+
+    def moved(first, last) -> None:
+        bar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            bar.grid_remove()
+        else:
+            bar.grid()
+
+    canvas.configure(yscrollcommand=moved)
 
 
 def main_button(parent, text: str, command, **kw):
@@ -154,6 +177,16 @@ def frame_of(window) -> int:
     return int(window.wm_frame(), 16)
 
 
+def front(window) -> None:
+    """Show it over the other windows. Windows may refuse it the keyboard (it
+    was opened by voice), but it is not left behind the window in use."""
+    window.deiconify()
+    window.attributes("-topmost", True)
+    window.lift()
+    window.focus_force()
+    window.after(400, lambda: window.attributes("-topmost", False))
+
+
 def polish(window, private: bool) -> bool:
     """Round corners; `private`: leave it out of screen captures. False when
     Windows cannot."""
@@ -168,10 +201,12 @@ def polish(window, private: bool) -> bool:
     return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
 
 
-def approval(window, title: str, text: str, buttons: list, default, seconds: float, answer, private: bool = True):
+def approval(
+    window, title: str, text: str, buttons: list, default, seconds: float | None, answer, private: bool = True
+):
     """Fill `window` with a question. `buttons`: [label, explanation, value],
     the first is the main one. `answer` gets one value, once: the default
-    after `seconds`, on Esc and when it is closed. No button has the focus,
+    after `seconds` (None: it waits), on Esc and when it is closed. No button has the focus,
     so a key meant for another app does not press one. Returns a function that
     closes it with the default."""
     import customtkinter as ctk
@@ -191,7 +226,7 @@ def approval(window, title: str, text: str, buttons: list, default, seconds: flo
     ctk.CTkLabel(head, text=title, font=font(18, "bold"), text_color=TEXT).pack(side="left")
     words = {"justify": "left", "anchor": "w", "text_color": DIM}
     ctk.CTkLabel(inside, text=text, font=font(14), wraplength=400, **words).pack(fill="x", pady=(12, 14))
-    left = {"s": math.ceil(seconds), "open": True}
+    left = {"s": seconds and math.ceil(seconds), "open": True}
 
     def close(value) -> None:
         if left["open"]:
@@ -211,6 +246,9 @@ def approval(window, title: str, text: str, buttons: list, default, seconds: flo
     def second() -> None:
         if not left["open"]:
             return
+        if left["s"] is None:
+            count.configure(text="Esc means no. Drag this window to look behind it.")
+            return
         if left["s"] <= 0:
             close(default)
             return
@@ -219,6 +257,15 @@ def approval(window, title: str, text: str, buttons: list, default, seconds: flo
         window.after(1000, second)
 
     second()
+    grab = [0, 0]
+    window.bind("<Button-1>", lambda e: grab.__setitem__(slice(None), [e.x_root, e.y_root]))
+
+    def drag(e) -> None:
+        x, y = window.winfo_x() + e.x_root - grab[0], window.winfo_y() + e.y_root - grab[1]
+        grab[:] = [e.x_root, e.y_root]
+        window.geometry(f"+{x}+{y}")
+
+    window.bind("<B1-Motion>", drag)
     window.bind("<Escape>", lambda _: close(default))
     window.protocol("WM_DELETE_WINDOW", lambda: close(default))
     window.update_idletasks()
@@ -233,7 +280,7 @@ def approval(window, title: str, text: str, buttons: list, default, seconds: flo
     return lambda value=default: close(value)
 
 
-def ask(title: str, text: str, buttons: list, default, seconds: float = 60):
+def ask(title: str, text: str, buttons: list, default, seconds: float | None = 60):
     """A question in a window of its own, before the bar exists. Blocks."""
     import tkinter as tk
 
@@ -256,7 +303,7 @@ def ask(title: str, text: str, buttons: list, default, seconds: float = 60):
 FIRST_ANSWER = 100  # exit codes of the window's own process: 100 is the first button
 
 
-def ask_apart(title: str, text: str, labels: list[str], seconds: float = 60) -> int | None:
+def ask_apart(title: str, text: str, labels: list[str], seconds: float | None = 60) -> int | None:
     """`ask` in a process of its own, as tkinter and the session's threads do
     not mix. The button's number, or None for no answer. Blocks."""
     from .overlay import helper_command

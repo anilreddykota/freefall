@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -18,8 +19,13 @@ from ctypes import wintypes as w
 from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
 
+from .._win32 import runs_as_admin, secure_desktop
 from ..open_links import instant_link, link_error
 
+ADMIN = (
+    "it runs as administrator, so Windows ignores every click and key Freefall sends there. Do not try: use say to "
+    "tell the user which button to press themselves, then done"
+)
 START_S = 12.0  # a cold app start
 FRONT_S = 1.0
 FOLDERS = {"desktop", "documents", "downloads", "pictures", "music", "videos"}
@@ -102,6 +108,12 @@ class Windows:
         self.u.GetWindowTextW(hwnd, buf, 512)
         return buf.value
 
+    def admin(self, hwnd: int | None) -> bool:
+        return bool(hwnd) and runs_as_admin(self.pid(hwnd))
+
+    def prompt(self) -> bool:
+        return secure_desktop()
+
     def window_class(self, hwnd: int) -> str:
         buf = ctypes.create_unicode_buffer(256)
         self.u.GetClassNameW(hwnd, buf, 256)
@@ -175,6 +187,28 @@ def _joined(text: str) -> str:
     return "".join(ch for ch in text.casefold() if ch.isalnum())
 
 
+def _sound(text: str) -> str:
+    """Roughly how it is said: "XAMPP" and "Zamp" are the same."""
+    text = re.sub(r"\bx", "s", text.casefold()).replace("ph", "f").replace("ck", "k").replace("z", "s")
+    return re.sub(r"(.)\1+", r"\1", _joined(text.replace("c", "k")))
+
+
+def sounds_like(name: str, options, most: int = 3, least: float = 0.7) -> list[str]:
+    """The names with a word that sounds like `name`, the nearest first."""
+    said = _sound(name)
+
+    def near(text: str) -> float:
+        parts = [_sound(text), *map(_sound, text.split())]
+        return max(SequenceMatcher(None, said, p).ratio() for p in parts)
+
+    scores = (
+        [(near(text), text) for text in options if not text.casefold().startswith("uninstall")]
+        if len(said) >= 3
+        else []
+    )
+    return [text for score, text in sorted(scores, key=lambda s: -s[0]) if score >= least][:most]
+
+
 def _begins(text: str, key: str) -> bool:
     words = text.split()
     return any(_joined("".join(words[i:])).startswith(key) for i in range(len(words)))
@@ -243,6 +277,7 @@ class Focus:
         if app is None:
             names = {_folded(text): text for text in installed}
             close = [names[n] for n in get_close_matches(_folded(name), names, 3, 0.5)]
+            close = list(dict.fromkeys(sounds_like(name, installed) + close))[:5]
             hint = f"; the closest names are {', '.join(close)}" if close else ""
             raise OSError(
                 f"open_not_found: no open window or installed app is called {name!r}{hint}; if it is also a website, open its https address instead"
@@ -250,7 +285,12 @@ class Focus:
         known = set(self.win.all())
         self.win.start(f"shell:AppsFolder\\{installed[app]}")
         end = time.monotonic() + START_S
+        asked = end + 170  # Windows may ask the user first whether it may start
         while time.monotonic() < end:
+            if self.win.prompt() and end < asked:
+                end = time.monotonic() + START_S
+                time.sleep(0.15)
+                continue
             # A new window, not one whose title happens to have the name.
             new = [h for h in self.win.all() if h not in known]
             if hwnd := self._find(app, new, loose=True) or (
@@ -270,6 +310,8 @@ class Focus:
             self.target = None
             raise OSError(f"Windows did not let {name!r} come to the front")
         self.target = hwnd
+        if self.win.admin(hwnd):
+            raise OSError(f"{name!r} is open and in front, but {ADMIN}")
         return "app"
 
     def clicked(self, x: float, y: float) -> None:
